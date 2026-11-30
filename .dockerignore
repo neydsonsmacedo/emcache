@@ -1,0 +1,37 @@
+# Git
+.git
+.gitignore
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.venv
+venv
+
+# IDE
+.vscode
+.idea
+
+# Docker
+docker-compose*.yml
+cookies.txt
+
+# Documentation / planning (not needed in image)
+*.md
+
+# Tests (not needed in production image)
+backend/tests
+
+# OS
+.DS_Store
+Thumbs.db
+
+# CI/CD
+.github
