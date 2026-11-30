@@ -259,6 +259,16 @@ async def list_items(user_id: UUID | str | None = None) -> list[dict[str, Any]]:
         return await cur.fetchall()
 
 
+async def get_item_by_pluggy_id(pluggy_item_id: str) -> dict[str, Any] | None:
+    """Fetch a Pluggy item by its external pluggy_item_id."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            load_sql("pluggy/get_item_by_pluggy_id.sql"),
+            (pluggy_item_id,),
+        )
+        return await cur.fetchone()
+
+
 async def list_accounts(
     item_id: str | None = None,
     user_id: UUID | str | None = None,
@@ -486,3 +496,49 @@ async def list_chat_messages(
             (str(session_id), limit),
         )
         return await cur.fetchall()
+
+
+async def list_user_identities(user_id: UUID | str) -> list[dict[str, Any]]:
+    """Return linked channel identities for a user."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(load_sql("users/list_identities.sql"), (str(user_id),))
+        return await cur.fetchall()
+
+
+async def create_auth_token(
+    *,
+    user_id: UUID | str,
+    token_hash: str,
+    purpose: str,
+    expires_at: Any,
+) -> dict[str, Any]:
+    """Persist a hashed temporary token (login exchange or refresh)."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            load_sql("auth/create_token.sql"),
+            (str(user_id), token_hash, purpose, expires_at),
+        )
+        row = await cur.fetchone()
+        assert row is not None
+        return row
+
+
+async def consume_auth_token(
+    *,
+    token_hash: str,
+    purpose: str,
+) -> dict[str, Any] | None:
+    """Atomically mark a valid, unexpired, unused token as used and return it."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            load_sql("auth/consume_token.sql"),
+            (token_hash, purpose),
+        )
+        return await cur.fetchone()
+
+
+async def revoke_auth_token(token_hash: str) -> bool:
+    """Revoke a token by its SHA-256 hash."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(load_sql("auth/revoke_token.sql"), (token_hash,))
+        return (await cur.fetchone()) is not None

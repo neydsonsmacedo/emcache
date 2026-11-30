@@ -5,9 +5,9 @@ import logging
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 
-from app import agent_service, db, telegram_service
+from app import agent_service, auth_service, db, telegram_service
 from app.config import settings
 
 logger = logging.getLogger("emcache.chat")
@@ -34,14 +34,13 @@ async def _read_media(file: UploadFile) -> agent_service.Media:
 
 @router.post("/api/chat")
 async def chat(
-    user_id: UUID = Form(...),
     message: str | None = Form(default=None),
     session_id: str | None = Form(default=None, description="ID externo opcional da conversa"),
     file: UploadFile | None = File(default=None),
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     """Send text and/or an audio/image attachment to the agent (web channel)."""
-    if not await db.get_user(user_id):
-        raise HTTPException(status_code=404, detail="Usuário não encontrado")
+    user_id = UUID(str(current_user["id"]))
 
     media = await _read_media(file) if file is not None and file.filename else None
     if not (message and message.strip()) and media is None:
@@ -59,13 +58,12 @@ async def chat(
 
 @router.get("/api/chat/history")
 async def chat_history(
-    user_id: UUID,
     session_id: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     """Restore the web conversation (most recent messages, chronological)."""
-    if not await db.get_user(user_id):
-        raise HTTPException(status_code=404, detail="Usuário não encontrado")
+    user_id = UUID(str(current_user["id"]))
     session = await db.get_or_create_chat_session(
         user_id=user_id, channel="web", external_session_id=session_id
     )
