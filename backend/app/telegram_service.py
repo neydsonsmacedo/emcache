@@ -7,7 +7,7 @@ from uuid import UUID
 
 import httpx
 
-from app import agent_service, db
+from app import agent_service, auth_service, db
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -106,6 +106,26 @@ async def _handle_command(chat_id: int, text: str, msg: dict[str, Any]) -> bool:
             username=(msg.get("from") or {}).get("username"),
         )
         await send_message(chat_id, "Conta vinculada! Agora é só conversar comigo. ✅")
+        return True
+    if command in {"/entrar", "/token"}:
+        sender = msg.get("from") or {}
+        display_name = " ".join(
+            p for p in (sender.get("first_name"), sender.get("last_name")) if p
+        ) or sender.get("username")
+        user = await db.get_or_create_user_by_identity(
+            channel="telegram",
+            external_id=str(chat_id),
+            username=sender.get("username"),
+            name=display_name,
+        )
+        raw_token, _ = await auth_service.create_exchange_token(user["id"])
+        ttl = max(1, settings.auth_exchange_token_minutes)
+        await send_message(
+            chat_id,
+            f"Seu token temporário de acesso (válido por {ttl} min, uso único):\n\n"
+            f"{raw_token}\n\n"
+            "Cole esse código na tela de login do painel web. Não compartilhe com ninguém.",
+        )
         return True
     return False
 

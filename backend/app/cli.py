@@ -78,6 +78,42 @@ async def _run_command(args: argparse.Namespace) -> int:
         if args.command == "chat":
             return await _chat(args)
 
+        if args.command == "auth-token":
+            from app import auth_service
+
+            if args.user_id:
+                user = await db.get_user(args.user_id)
+                if not user:
+                    print(f"User not found: {args.user_id}", file=sys.stderr)
+                    return 4
+            else:
+                if args.email:
+                    # Create a user with the supplied name and email
+                    user = await db.create_user(name=args.name or None, email=args.email)
+                    # Link the newly created user to the generic CLI identity
+                    await db.link_user_identity(
+                        user_id=user["id"],
+                        channel="cli",
+                        external_id="dev",
+                        username=args.name,
+                        metadata=None,
+                    )
+                else:
+                    user = await db.get_or_create_user_by_identity(
+                        channel="cli",
+                        external_id="dev",
+                        name=args.name or "Dev CLI",
+                    )
+            raw_token, expires_at = await auth_service.create_exchange_token(user["id"])
+            _print_json(
+                {
+                    "user_id": user["id"],
+                    "token": raw_token,
+                    "expires_at": expires_at,
+                }
+            )
+            return 0
+
         return 1
     except PluggyNotConfiguredError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
@@ -218,6 +254,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--audio", default=None, help="Path to an audio file")
     p_chat.add_argument("--image", default=None, help="Path to a receipt image")
     p_chat.add_argument("--user-id", dest="user_id", default=None, help="Existing user UUID")
+
+    p_auth = sub.add_parser(
+        "auth-token", help="Generate a one-time temporary login token for the web UI."
+    )
+    p_auth.add_argument("--user-id", dest="user_id", default=None, help="Existing user UUID")
+    p_auth.add_argument("--name", default=None, help="Display name when creating dev user")
+    p_auth.add_argument("--email", default=None, help="Email when creating dev user")
     return parser
 
 

@@ -45,6 +45,17 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_webhook_secret: str = ""
 
+    auth_secret_key: str = ""
+    auth_access_token_minutes: int = 30
+    auth_refresh_token_days: int = 7
+    auth_exchange_token_minutes: int = 10
+    auth_cookie_secure: bool = False
+    cors_allowed_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return [o.strip() for o in self.cors_allowed_origins.split(",") if o.strip()]
+
     @property
     def database_url(self) -> str:
         return (

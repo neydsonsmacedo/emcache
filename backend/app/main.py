@@ -6,10 +6,12 @@ from typing import Any
 from uuid import UUID
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from app import (
+    auth_service,
     db,
     financial_service,
     llm_client,
@@ -18,7 +20,9 @@ from app import (
     reconcile_service,
     sync_service,
 )
+from app.auth_api import router as auth_router
 from app.chat_api import router as chat_router
+from app.config import settings
 from app.llm_metrics import LLMMetricsCallbackHandler, MetricsRecorder
 from app.pluggy_client import PluggyNotConfiguredError, pluggy_client
 
@@ -42,12 +46,31 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+app.include_router(auth_router)
 app.include_router(chat_router)
+
+
+def _user_uuid(current_user: dict[str, Any]) -> UUID:
+    return UUID(str(current_user["id"]))
+
+
+async def _require_pluggy_item_owner(item_id: str, user_id: UUID) -> dict[str, Any]:
+    item = await db.get_item_by_pluggy_id(item_id)
+    if not item or str(item.get("user_id") or "") != str(user_id):
+        raise HTTPException(status_code=404, detail="Item Pluggy não encontrado")
+    return item
 
 
 class ConnectTokenRequest(BaseModel):
     itemId: str | None = None
-    clientUserId: str | None = None
 
 
 class RegisterItemRequest(BaseModel):
@@ -55,7 +78,6 @@ class RegisterItemRequest(BaseModel):
 
 
 class ManualTransactionCreateRequest(BaseModel):
-    user_id: UUID | None = None
     data: date | None = None
     valor_cents: int | None = Field(default=None, ge=0)
     type: str = Field(default="DEBIT", pattern="^(DEBIT|CREDIT)$")
@@ -83,7 +105,6 @@ class ManualTransactionUpdateRequest(BaseModel):
 
 class ReconcileRequest(BaseModel):
     pluggy_transaction_id: str
-    user_id: UUID | None = None
 
 
 @app.get("/health")
@@ -94,12 +115,16 @@ async def health() -> dict[str, str]:
 @app.post("/api/pluggy/connect-token")
 async def create_connect_token(
     body: ConnectTokenRequest | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     try:
         req = body or ConnectTokenRequest()
+        user_id = _user_uuid(current_user)
+        if req.itemId:
+            await _require_pluggy_item_owner(req.itemId, user_id)
         data = await pluggy_client.create_connect_token(
             item_id=req.itemId,
-            client_user_id=req.clientUserId,
+            client_user_id=str(user_id),
         )
         return {"accessToken": data["accessToken"]}
     except PluggyNotConfiguredError as exc:
@@ -115,11 +140,20 @@ async def create_connect_token(
 async def register_item(
     body: RegisterItemRequest,
     background_tasks: BackgroundTasks,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     """Register a newly connected itemId and start syncing in the background."""
+    user_id = _user_uuid(current_user)
+    existing = await db.get_item_by_pluggy_id(body.itemId)
+    if existing and existing.get("user_id") and str(existing["user_id"]) != str(user_id):
+        raise HTTPException(status_code=403, detail="Item pertence a outro usuário")
     try:
-        item, accounts = await sync_service.sync_item_and_accounts(body.itemId)
-        background_tasks.add_task(sync_service.sync_full_item, body.itemId)
+        item, accounts = await sync_service.sync_item_and_accounts(
+            body.itemId, user_id=str(user_id)
+        )
+        background_tasks.add_task(
+            sync_service.sync_full_item, body.itemId, user_id=str(user_id)
+        )
         return {
             "item_id": body.itemId,
             "status": item.get("status"),
@@ -143,10 +177,15 @@ async def sync_item(
         default=None,
         description="Data inicial YYYY-MM-DD (opcional)",
     ),
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     """Manually trigger full sync of an item (item, accounts, transactions)."""
+    user_id = _user_uuid(current_user)
+    await _require_pluggy_item_owner(item_id, user_id)
     try:
-        return await sync_service.sync_full_item(item_id, date_from=date_from)
+        return await sync_service.sync_full_item(
+            item_id, date_from=date_from, user_id=str(user_id)
+        )
     except PluggyNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
@@ -163,8 +202,10 @@ async def refresh_item(
         default=False,
         description="Aguardar Pluggy concluir a coleta no banco e sincronizar no DB",
     ),
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     """Trigger Pluggy to re-fetch fresh data from the financial institution."""
+    await _require_pluggy_item_owner(item_id, _user_uuid(current_user))
     try:
         return await sync_service.refresh_item(item_id, wait=wait)
     except PluggyNotConfiguredError as exc:
@@ -184,14 +225,14 @@ async def get_institutions() -> dict[str, Any]:
 
 @app.get("/api/transactions")
 async def get_unified_transactions(
-    user_id: UUID | None = None,
     institution_id: UUID | None = None,
     source: str | None = Query(default=None, pattern="^(pluggy|manual)$"),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     transactions = await db.list_unified_transactions(
-        user_id=user_id,
+        user_id=_user_uuid(current_user),
         institution_id=institution_id,
         source=source,
         limit=limit,
@@ -201,17 +242,19 @@ async def get_unified_transactions(
 
 
 @app.get("/api/pluggy/items")
-async def get_items(user_id: UUID | None = None) -> dict[str, Any]:
-    items = await db.list_items(user_id=user_id)
+async def get_items(
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
+) -> dict[str, Any]:
+    items = await db.list_items(user_id=_user_uuid(current_user))
     return {"results": items}
 
 
 @app.get("/api/pluggy/accounts")
 async def get_accounts(
     item_id: str | None = None,
-    user_id: UUID | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
-    accounts = await db.list_accounts(item_id=item_id, user_id=user_id)
+    accounts = await db.list_accounts(item_id=item_id, user_id=_user_uuid(current_user))
     return {"results": accounts}
 
 
@@ -219,14 +262,14 @@ async def get_accounts(
 async def get_transactions(
     account_id: str | None = None,
     item_id: str | None = None,
-    user_id: UUID | None = None,
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     transactions = await db.list_transactions(
         account_id=account_id,
         item_id=item_id,
-        user_id=user_id,
+        user_id=_user_uuid(current_user),
         limit=limit,
         offset=offset,
     )
@@ -250,15 +293,15 @@ async def pluggy_webhook(
 
 @app.get("/api/analytics/summary")
 async def get_analytics_summary(
-    user_id: UUID | None = None,
     period: str | None = Query(default=None, pattern="^(day|week|month|custom)$"),
     date_from: date | None = None,
     date_to: date | None = None,
     institution_id: UUID | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     try:
         return await financial_service.get_analytics_summary(
-            user_id=user_id,
+            user_id=_user_uuid(current_user),
             period=period,
             date_from=date_from,
             date_to=date_to,
@@ -270,16 +313,16 @@ async def get_analytics_summary(
 
 @app.get("/api/analytics/by-category")
 async def get_analytics_by_category(
-    user_id: UUID | None = None,
     type: str | None = Query(default="DEBIT", pattern="^(DEBIT|CREDIT)$"),
     period: str | None = Query(default=None, pattern="^(day|week|month|custom)$"),
     date_from: date | None = None,
     date_to: date | None = None,
     institution_id: UUID | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     try:
         rows = await financial_service.get_spending_by_category(
-            user_id=user_id,
+            user_id=_user_uuid(current_user),
             entry_type=type,
             period=period,
             date_from=date_from,
@@ -293,14 +336,14 @@ async def get_analytics_by_category(
 
 @app.get("/api/analytics/by-institution")
 async def get_analytics_by_institution(
-    user_id: UUID | None = None,
     period: str | None = Query(default=None, pattern="^(day|week|month|custom)$"),
     date_from: date | None = None,
     date_to: date | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     try:
         rows = await financial_service.get_spending_by_institution(
-            user_id=user_id,
+            user_id=_user_uuid(current_user),
             period=period,
             date_from=date_from,
             date_to=date_to,
@@ -312,16 +355,16 @@ async def get_analytics_by_institution(
 
 @app.get("/api/analytics/cashflow")
 async def get_analytics_cashflow(
-    user_id: UUID | None = None,
     granularity: str = Query(default="day", pattern="^(day|week|month)$"),
     period: str | None = Query(default=None, pattern="^(day|week|month|custom)$"),
     date_from: date | None = None,
     date_to: date | None = None,
     institution_id: UUID | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     try:
         rows = await financial_service.get_cashflow(
-            user_id=user_id,
+            user_id=_user_uuid(current_user),
             granularity=granularity,
             period=period,
             date_from=date_from,
@@ -340,13 +383,13 @@ async def get_analytics_cashflow(
 
 @app.get("/api/manual-transactions")
 async def list_manual_transactions(
-    user_id: UUID | None = None,
     status: str | None = Query(default=None, pattern="^(completo|pendente)$"),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     rows = await financial_service.list_manual_transactions(
-        user_id=user_id,
+        user_id=_user_uuid(current_user),
         status=status,
         limit=limit,
         offset=offset,
@@ -357,10 +400,11 @@ async def list_manual_transactions(
 @app.post("/api/manual-transactions", status_code=201)
 async def create_manual_transaction(
     body: ManualTransactionCreateRequest,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     try:
         return await financial_service.create_manual_transaction(
-            user_id=body.user_id,
+            user_id=_user_uuid(current_user),
             data=body.data,
             valor_cents=body.valor_cents,
             entry_type=body.type,
@@ -380,11 +424,11 @@ async def create_manual_transaction(
 @app.get("/api/manual-transactions/{transaction_id}")
 async def get_manual_transaction(
     transaction_id: UUID,
-    user_id: UUID | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     row = await financial_service.get_manual_transaction(
         transaction_id,
-        user_id=user_id,
+        user_id=_user_uuid(current_user),
     )
     if not row:
         raise HTTPException(status_code=404, detail="Transação manual não encontrada")
@@ -395,7 +439,7 @@ async def get_manual_transaction(
 async def update_manual_transaction(
     transaction_id: UUID,
     body: ManualTransactionUpdateRequest,
-    user_id: UUID | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     fields = body.model_dump(exclude_unset=True)
     kwargs: dict[str, Any] = {}
@@ -416,7 +460,7 @@ async def update_manual_transaction(
     try:
         row = await financial_service.update_manual_transaction(
             transaction_id,
-            user_id=user_id,
+            user_id=_user_uuid(current_user),
             **kwargs,
         )
     except ValueError as exc:
@@ -430,11 +474,11 @@ async def update_manual_transaction(
 @app.delete("/api/manual-transactions/{transaction_id}")
 async def delete_manual_transaction(
     transaction_id: UUID,
-    user_id: UUID | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, bool]:
     deleted = await financial_service.delete_manual_transaction(
         transaction_id,
-        user_id=user_id,
+        user_id=_user_uuid(current_user),
     )
     if not deleted:
         raise HTTPException(status_code=404, detail="Transação manual não encontrada")
@@ -448,12 +492,12 @@ async def delete_manual_transaction(
 
 @app.get("/api/reconciliation/suggestions")
 async def get_reconciliation_suggestions(
-    user_id: UUID,
     manual_transaction_id: UUID | None = None,
     date_window_days: int = Query(default=3, ge=0, le=30),
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     results = await reconcile_service.find_reconciliation_candidates(
-        user_id,
+        _user_uuid(current_user),
         manual_transaction_id=manual_transaction_id,
         date_window_days=date_window_days,
     )
@@ -462,12 +506,12 @@ async def get_reconciliation_suggestions(
 
 @app.post("/api/reconciliation/auto")
 async def run_auto_reconciliation(
-    user_id: UUID,
     date_window_days: int = Query(default=3, ge=0, le=30),
     min_score: float = Query(default=0.75, ge=0.5, le=1.0),
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     return await reconcile_service.auto_reconcile_user(
-        user_id,
+        _user_uuid(current_user),
         date_window_days=date_window_days,
         min_score=min_score,
     )
@@ -477,12 +521,13 @@ async def run_auto_reconciliation(
 async def reconcile_manual_transaction(
     transaction_id: UUID,
     body: ReconcileRequest,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     try:
         return await reconcile_service.reconcile_manual_transaction(
             transaction_id,
             body.pluggy_transaction_id,
-            user_id=body.user_id,
+            user_id=_user_uuid(current_user),
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -495,11 +540,11 @@ async def reconcile_manual_transaction(
 @app.delete("/api/manual-transactions/{transaction_id}/reconcile")
 async def unreconcile_manual_transaction(
     transaction_id: UUID,
-    user_id: UUID | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     row = await reconcile_service.unreconcile_manual_transaction(
         transaction_id,
-        user_id=user_id,
+        user_id=_user_uuid(current_user),
     )
     if not row:
         raise HTTPException(status_code=404, detail="Transação manual não encontrada")
@@ -512,7 +557,6 @@ async def unreconcile_manual_transaction(
 
 
 class LLMConfigCreateRequest(BaseModel):
-    user_id: UUID
     name: str = Field(min_length=1, max_length=80)
     provider: str = Field(min_length=1, max_length=30)
     base_url: str = Field(min_length=1)
@@ -537,14 +581,21 @@ class LLMConfigUpdateRequest(BaseModel):
 
 
 @app.get("/api/llm/configs")
-async def list_llm_configs(user_id: UUID) -> dict[str, Any]:
-    return {"results": await llm_registry.list_configs(user_id)}
+async def list_llm_configs(
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
+) -> dict[str, Any]:
+    return {"results": await llm_registry.list_configs(_user_uuid(current_user))}
 
 
 @app.post("/api/llm/configs", status_code=201)
-async def create_llm_config(payload: LLMConfigCreateRequest) -> dict[str, Any]:
+async def create_llm_config(
+    payload: LLMConfigCreateRequest,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
+) -> dict[str, Any]:
     try:
-        return await llm_registry.create_config(**payload.model_dump())
+        return await llm_registry.create_config(
+            user_id=_user_uuid(current_user), **payload.model_dump()
+        )
     except llm_registry.LLMError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
@@ -553,11 +604,13 @@ async def create_llm_config(payload: LLMConfigCreateRequest) -> dict[str, Any]:
 
 @app.patch("/api/llm/configs/{config_id}")
 async def update_llm_config(
-    config_id: UUID, user_id: UUID, payload: LLMConfigUpdateRequest
+    config_id: UUID,
+    payload: LLMConfigUpdateRequest,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     try:
         row = await llm_registry.update_config(
-            config_id, user_id, payload.model_dump(exclude_unset=True)
+            config_id, _user_uuid(current_user), payload.model_dump(exclude_unset=True)
         )
     except llm_registry.LLMError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -567,14 +620,21 @@ async def update_llm_config(
 
 
 @app.delete("/api/llm/configs/{config_id}")
-async def delete_llm_config(config_id: UUID, user_id: UUID) -> dict[str, bool]:
-    if not await llm_registry.delete_config(config_id, user_id):
+async def delete_llm_config(
+    config_id: UUID,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
+) -> dict[str, bool]:
+    if not await llm_registry.delete_config(config_id, _user_uuid(current_user)):
         raise HTTPException(status_code=404, detail="Configuração não encontrada")
     return {"deleted": True}
 
 
 @app.post("/api/llm/configs/{config_id}/test")
-async def test_llm_config(config_id: UUID, user_id: UUID) -> dict[str, Any]:
+async def test_llm_config(
+    config_id: UUID,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
+) -> dict[str, Any]:
+    user_id = _user_uuid(current_user)
     try:
         target = await llm_registry.get_target_by_config(config_id, user_id)
     except llm_registry.LLMError as exc:
@@ -603,23 +663,27 @@ async def test_llm_config(config_id: UUID, user_id: UUID) -> dict[str, Any]:
 
 @app.get("/api/metrics/llm/summary")
 async def llm_metrics_summary(
-    user_id: UUID | None = None, date_from: date | None = None, date_to: date | None = None
+    date_from: date | None = None,
+    date_to: date | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     try:
-        return await metrics_service.get_summary(user_id, date_from, date_to)
+        return await metrics_service.get_summary(_user_uuid(current_user), date_from, date_to)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/metrics/llm/daily")
 async def llm_metrics_daily(
-    user_id: UUID | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
     granularity: str = Query(default="day", pattern="^(day|week|month)$"),
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
     try:
-        rows = await metrics_service.get_daily(user_id, date_from, date_to, granularity)
+        rows = await metrics_service.get_daily(
+            _user_uuid(current_user), date_from, date_to, granularity
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"results": rows}
@@ -627,20 +691,21 @@ async def llm_metrics_daily(
 
 @app.get("/api/metrics/llm/by-model")
 async def llm_metrics_by_model(
-    user_id: UUID | None = None, date_from: date | None = None, date_to: date | None = None
+    date_from: date | None = None,
+    date_to: date | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
-    return {"results": await metrics_service.get_by_model(user_id, date_from, date_to)}
-
-
-@app.get("/api/metrics/llm/by-user")
-async def llm_metrics_by_user(
-    date_from: date | None = None, date_to: date | None = None
-) -> dict[str, Any]:
-    return {"results": await metrics_service.get_by_user(date_from, date_to)}
+    return {
+        "results": await metrics_service.get_by_model(_user_uuid(current_user), date_from, date_to)
+    }
 
 
 @app.get("/api/metrics/llm/tools")
 async def llm_metrics_tools(
-    user_id: UUID | None = None, date_from: date | None = None, date_to: date | None = None
+    date_from: date | None = None,
+    date_to: date | None = None,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
 ) -> dict[str, Any]:
-    return {"results": await metrics_service.get_tools_usage(user_id, date_from, date_to)}
+    return {
+        "results": await metrics_service.get_tools_usage(_user_uuid(current_user), date_from, date_to)
+    }
