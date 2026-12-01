@@ -20,6 +20,7 @@ async def sync_item_and_accounts(
 
     accounts = await pluggy_client.list_accounts(item_id)
     await db.upsert_accounts(item_id, accounts)
+    await db.resolve_and_update_item_institution(item_id, accounts=accounts)
     return item, accounts
 
 

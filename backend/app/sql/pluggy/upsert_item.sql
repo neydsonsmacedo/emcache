@@ -7,7 +7,10 @@ INSERT INTO pluggy_items (
 )
 ON CONFLICT (pluggy_item_id) DO UPDATE SET
     user_id = COALESCE(EXCLUDED.user_id, pluggy_items.user_id),
-    institution_id = COALESCE(EXCLUDED.institution_id, pluggy_items.institution_id),
+    institution_id = CASE
+        WHEN pluggy_items.institution_override THEN pluggy_items.institution_id
+        ELSE COALESCE(EXCLUDED.institution_id, pluggy_items.institution_id)
+    END,
     connector_id = EXCLUDED.connector_id,
     connector_name = EXCLUDED.connector_name,
     status = EXCLUDED.status,

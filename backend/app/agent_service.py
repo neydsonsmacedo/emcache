@@ -16,6 +16,7 @@ from langchain.agents.middleware import ModelFallbackMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
 from app import db, financial_service as fs, llm_client, llm_registry
+from app.config import local_today
 from app.llm_metrics import LLMMetricsCallbackHandler, MetricsRecorder
 from app.agent_prompt import build_system_prompt
 from app.agent_tools import ToolContext, build_tools, dump_result
@@ -205,7 +206,7 @@ async def _handle(
     institutions = await db.list_institutions()
 
     system = build_system_prompt(
-        today=today or date.today(), institutions=institutions, pending=pending
+        today=today or local_today(), institutions=institutions, pending=pending
     )
     messages: list[BaseMessage] = [*_history_messages(history), HumanMessage(content=text)]
 

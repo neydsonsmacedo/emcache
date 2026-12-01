@@ -26,7 +26,7 @@ const NAV_ITEMS: NavItem[] = [
   {
     to: '/chat',
     label: 'Chat',
-    description: 'Agente financeiro',
+    description: 'Otto',
     icon: MessageSquare,
   },
   {

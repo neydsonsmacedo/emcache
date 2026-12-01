@@ -4,6 +4,8 @@ from typing import Any
 from uuid import UUID
 
 from app import db
+from app.config import local_today
+from app.institution_resolver import resolve_by_alias
 from app.sql_loader import load_sql
 
 VALID_ENTRY_TYPES = {"DEBIT", "CREDIT"}
@@ -93,7 +95,7 @@ def resolve_period_dates(
     if period is None:
         return None, None
 
-    today = reference_date or date.today()
+    today = reference_date or local_today()
     if period == "day":
         return today, today
     if period == "week":
@@ -158,6 +160,23 @@ async def _resolve_institution(
         inst = await cur.fetchone()
         if inst:
             return inst["id"], cleaned_origem
+        alias_match = resolve_by_alias(cleaned_origem)
+        if alias_match:
+            if alias_match.bank_code:
+                cur_code = await conn.execute(
+                    load_sql("institutions/find_by_bank_code.sql"),
+                    (alias_match.bank_code,),
+                )
+                inst_by_code = await cur_code.fetchone()
+                if inst_by_code:
+                    return inst_by_code["id"], inst_by_code["name"]
+            cur_slug = await conn.execute(
+                load_sql("institutions/find_by_name_or_slug.sql"),
+                {"query": alias_match.slug},
+            )
+            inst_by_slug = await cur_slug.fetchone()
+            if inst_by_slug:
+                return inst_by_slug["id"], inst_by_slug["name"]
         return None, cleaned_origem
 
     if tipo_transacao == "Dinheiro":
