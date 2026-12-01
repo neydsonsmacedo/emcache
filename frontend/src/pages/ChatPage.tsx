@@ -164,7 +164,7 @@ export function ChatPage() {
             </div>
             <div className="min-w-0">
               <h1 className="truncate text-sm font-semibold text-white sm:text-base">
-                Agente Financeiro
+                Otto
               </h1>
               <p className="truncate text-xs text-slate-400">
                 {user?.name || user?.email || 'Sessão autenticada'}
@@ -255,7 +255,7 @@ export function ChatPage() {
               </div>
               <div className="flex items-center gap-2 rounded-2xl rounded-tl-sm border border-slate-800 bg-slate-900/95 px-4 py-3 text-xs text-slate-400">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
-                <span>Agente processando...</span>
+                <span>Otto processando...</span>
               </div>
             </div>
           )}

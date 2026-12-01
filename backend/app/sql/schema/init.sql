@@ -43,10 +43,14 @@ CREATE TABLE IF NOT EXISTS institutions (
     name VARCHAR(150) NOT NULL,
     slug VARCHAR(100) UNIQUE NOT NULL,
     pluggy_connector_id INTEGER UNIQUE,
+    bank_code VARCHAR(10) UNIQUE,
     kind VARCHAR(30) NOT NULL DEFAULT 'bank',
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE institutions
+    ADD COLUMN IF NOT EXISTS bank_code VARCHAR(10) UNIQUE;
 
 INSERT INTO institutions (name, slug, pluggy_connector_id, kind)
 VALUES
@@ -61,6 +65,7 @@ CREATE TABLE IF NOT EXISTS pluggy_items (
     pluggy_item_id VARCHAR(100) UNIQUE NOT NULL,
     user_id UUID REFERENCES users(id) ON DELETE SET NULL,
     institution_id UUID REFERENCES institutions(id) ON DELETE SET NULL,
+    institution_override BOOLEAN NOT NULL DEFAULT FALSE,
     connector_id INTEGER,
     connector_name VARCHAR(150),
     status VARCHAR(50) NOT NULL DEFAULT 'UPDATING',
@@ -75,7 +80,8 @@ CREATE TABLE IF NOT EXISTS pluggy_items (
 
 ALTER TABLE pluggy_items
     ADD COLUMN IF NOT EXISTS user_id UUID REFERENCES users(id) ON DELETE SET NULL,
-    ADD COLUMN IF NOT EXISTS institution_id UUID REFERENCES institutions(id) ON DELETE SET NULL;
+    ADD COLUMN IF NOT EXISTS institution_id UUID REFERENCES institutions(id) ON DELETE SET NULL,
+    ADD COLUMN IF NOT EXISTS institution_override BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS pluggy_accounts (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -218,7 +224,10 @@ SELECT
     pt.payment_method,
     pt.merchant_name,
     pi.institution_id,
-    COALESCE(inst.name, pi.connector_name) AS institution_name,
+    COALESCE(
+        inst.name,
+        CASE WHEN pi.connector_id = 200 THEN NULL ELSE pi.connector_name END
+    ) AS institution_name,
     pt.pluggy_account_id AS account_id,
     pa.name AS account_name,
     pt.pluggy_transaction_id,

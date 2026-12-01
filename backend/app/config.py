@@ -1,3 +1,6 @@
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -51,6 +54,7 @@ class Settings(BaseSettings):
     auth_exchange_token_minutes: int = 10
     auth_cookie_secure: bool = False
     cors_allowed_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    app_timezone: str = "America/Sao_Paulo"
 
     @property
     def cors_origins(self) -> list[str]:
@@ -65,3 +69,8 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def local_today() -> date:
+    """Return the current calendar date in the configured application timezone."""
+    return datetime.now(ZoneInfo(settings.app_timezone)).date()

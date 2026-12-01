@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from app import db, sync_service
+from app.config import local_today
 from app.pluggy_client import PluggyNotConfiguredError, pluggy_client
 
 
@@ -57,7 +58,7 @@ async def _run_command(args: argparse.Namespace) -> int:
 
             from app import metrics_service
 
-            since = date.today() - timedelta(days=args.days)
+            since = local_today() - timedelta(days=args.days)
             _print_json(
                 {
                     "since": since,

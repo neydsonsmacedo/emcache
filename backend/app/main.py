@@ -77,6 +77,11 @@ class RegisterItemRequest(BaseModel):
     itemId: str
 
 
+class ItemInstitutionUpdateRequest(BaseModel):
+    institution_id: UUID | None = None
+    institution_name: str | None = Field(default=None, min_length=1, max_length=150)
+
+
 class ManualTransactionCreateRequest(BaseModel):
     data: date | None = None
     valor_cents: int | None = Field(default=None, ge=0)
@@ -215,6 +220,28 @@ async def refresh_item(
             status_code=exc.response.status_code,
             detail=f"Erro da Pluggy: {exc.response.text}",
         ) from exc
+
+
+@app.patch("/api/pluggy/items/{item_id}/institution")
+async def update_item_institution(
+    item_id: str,
+    body: ItemInstitutionUpdateRequest,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
+) -> dict[str, Any]:
+    """Manually assign or override the bank institution for a Pluggy item."""
+    await _require_pluggy_item_owner(item_id, _user_uuid(current_user))
+    try:
+        updated = await db.set_item_institution(
+            item_id,
+            institution_id=body.institution_id,
+            institution_name=body.institution_name,
+            manual_override=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="Item Pluggy não encontrado")
+    return updated
 
 
 @app.get("/api/institutions")

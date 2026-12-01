@@ -1,5 +1,3 @@
-import re
-import unicodedata
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 from uuid import UUID
@@ -9,6 +7,13 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from app.config import settings
+from app.institution_resolver import (
+    ResolvedInstitution,
+    is_aggregator_connector,
+    resolve_by_alias,
+    resolve_institution_from_accounts,
+    slugify_institution,
+)
 from app.sql_loader import load_sql
 
 pool = AsyncConnectionPool(
@@ -28,9 +33,47 @@ def to_cents(value: float | int | str | None) -> int | None:
 
 def _slugify(value: str) -> str:
     """Normalize an institution name into an ASCII URL-safe slug."""
-    normalized = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
-    slug = re.sub(r"[^a-z0-9]+", "-", normalized.lower()).strip("-")
-    return slug or "institution"
+    return slugify_institution(value)
+
+
+async def _upsert_resolved_institution(
+    conn: Any,
+    resolved: ResolvedInstitution,
+) -> UUID | None:
+    """Find or create a canonical institution row from a ResolvedInstitution."""
+    if resolved.bank_code:
+        cur = await conn.execute(
+            load_sql("institutions/find_by_bank_code.sql"),
+            (resolved.bank_code,),
+        )
+        by_code = await cur.fetchone()
+        if by_code:
+            return by_code["id"]
+
+    cur = await conn.execute(load_sql("institutions/find_by_slug.sql"), (resolved.slug,))
+    by_slug = await cur.fetchone()
+    if by_slug:
+        if resolved.bank_code:
+            await conn.execute(
+                load_sql("institutions/set_bank_code.sql"),
+                (resolved.bank_code, by_slug["id"]),
+            )
+        return by_slug["id"]
+
+    if resolved.bank_code:
+        cur = await conn.execute(
+            load_sql("institutions/upsert_by_bank_code.sql"),
+            (resolved.name, resolved.slug, resolved.bank_code),
+        )
+        inserted = await cur.fetchone()
+        return inserted["id"] if inserted else None
+
+    cur = await conn.execute(
+        load_sql("institutions/upsert_by_slug.sql"),
+        (resolved.name, resolved.slug),
+    )
+    inserted = await cur.fetchone()
+    return inserted["id"] if inserted else None
 
 
 async def _upsert_institution_from_connector(
@@ -38,12 +81,16 @@ async def _upsert_institution_from_connector(
     connector_id: int | None,
     connector_name: str | None,
 ) -> UUID | None:
-    """Resolve or create an institution row for a Pluggy connector."""
+    """Resolve or create an institution row for a non-aggregator Pluggy connector."""
+    if is_aggregator_connector(connector_id, connector_name):
+        return None
     if connector_id is None and not connector_name:
         return None
 
-    name = (connector_name or f"Connector {connector_id}").strip()
-    base_slug = _slugify(name)
+    alias_match = resolve_by_alias(connector_name)
+    name = alias_match.name if alias_match else (connector_name or f"Connector {connector_id}").strip()
+    base_slug = alias_match.slug if alias_match else _slugify(name)
+    bank_code = alias_match.bank_code if alias_match else None
 
     if connector_id is not None:
         cur = await conn.execute(
@@ -56,7 +103,25 @@ async def _upsert_institution_from_connector(
                 load_sql("institutions/update_name.sql"),
                 (name, row["id"], name),
             )
+            if bank_code:
+                await conn.execute(
+                    load_sql("institutions/set_bank_code.sql"),
+                    (bank_code, row["id"]),
+                )
             return row["id"]
+
+        if bank_code:
+            cur = await conn.execute(
+                load_sql("institutions/find_by_bank_code.sql"),
+                (bank_code,),
+            )
+            existing_code = await cur.fetchone()
+            if existing_code and existing_code["pluggy_connector_id"] is None:
+                await conn.execute(
+                    load_sql("institutions/attach_connector_by_id.sql"),
+                    (connector_id, existing_code["name"], existing_code["id"]),
+                )
+                return existing_code["id"]
 
         slug = base_slug
         cur = await conn.execute(load_sql("institutions/find_by_slug.sql"), (slug,))
@@ -67,6 +132,11 @@ async def _upsert_institution_from_connector(
                     load_sql("institutions/attach_connector_by_id.sql"),
                     (connector_id, name, existing_slug["id"]),
                 )
+                if bank_code:
+                    await conn.execute(
+                        load_sql("institutions/set_bank_code.sql"),
+                        (bank_code, existing_slug["id"]),
+                    )
                 return existing_slug["id"]
             slug = f"{base_slug}-{connector_id}"
 
@@ -75,14 +145,98 @@ async def _upsert_institution_from_connector(
             (name, slug, connector_id),
         )
         inserted = await cur.fetchone()
+        if inserted and bank_code:
+            await conn.execute(
+                load_sql("institutions/set_bank_code.sql"),
+                (bank_code, inserted["id"]),
+            )
         return inserted["id"] if inserted else None
 
-    cur = await conn.execute(
-        load_sql("institutions/upsert_by_slug.sql"),
-        (name, base_slug),
+    return await _upsert_resolved_institution(
+        conn,
+        ResolvedInstitution(name=name, slug=base_slug, bank_code=bank_code),
     )
-    row = await cur.fetchone()
-    return row["id"] if row else None
+
+
+async def resolve_and_update_item_institution(
+    item_id: str,
+    accounts: list[dict[str, Any]] | None = None,
+) -> UUID | None:
+    """Resolve and persist the real bank institution for an aggregator Pluggy item."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            load_sql("pluggy/get_item_by_pluggy_id.sql"),
+            (item_id,),
+        )
+        item = await cur.fetchone()
+        if not item:
+            return None
+        if item.get("institution_override"):
+            return item.get("institution_id")
+        if not is_aggregator_connector(item.get("connector_id"), item.get("connector_name")):
+            return item.get("institution_id")
+
+        account_rows = accounts
+        if account_rows is None:
+            cur_acc = await conn.execute(
+                load_sql("pluggy/list_accounts_raw_by_item.sql"),
+                (item_id,),
+            )
+            account_rows = await cur_acc.fetchall()
+
+        resolved = resolve_institution_from_accounts(account_rows)
+        if not resolved:
+            return item.get("institution_id")
+
+        inst_id = await _upsert_resolved_institution(conn, resolved)
+        if inst_id:
+            await conn.execute(
+                load_sql("pluggy/update_item_institution.sql"),
+                (inst_id, item_id),
+            )
+        return inst_id
+
+
+async def set_item_institution(
+    pluggy_item_id: str,
+    *,
+    institution_id: UUID | str | None = None,
+    institution_name: str | None = None,
+    manual_override: bool = True,
+) -> dict[str, Any] | None:
+    """Explicitly assign an institution to a Pluggy item (by ID or name)."""
+    async with pool.connection() as conn:
+        target_id: UUID | None = None
+        if institution_id is not None:
+            cur = await conn.execute(
+                load_sql("institutions/get_by_id.sql"),
+                {"id": str(institution_id)},
+            )
+            inst = await cur.fetchone()
+            if not inst:
+                raise ValueError(f"Instituição não encontrada: {institution_id}")
+            target_id = inst["id"]
+        elif institution_name and institution_name.strip():
+            cleaned = institution_name.strip()
+            alias = resolve_by_alias(cleaned)
+            resolved = alias or ResolvedInstitution(
+                name=cleaned,
+                slug=_slugify(cleaned),
+                bank_code=None,
+            )
+            target_id = await _upsert_resolved_institution(conn, resolved)
+        else:
+            raise ValueError("Informe institution_id ou institution_name")
+
+        cur_upd = await conn.execute(
+            load_sql("pluggy/set_item_institution_override.sql"),
+            {
+                "pluggy_item_id": pluggy_item_id,
+                "institution_id": target_id,
+                "institution_override": manual_override,
+            },
+        )
+        return await cur_upd.fetchone()
 
 
 async def init_pluggy_schema() -> None:
@@ -102,8 +256,30 @@ async def init_pluggy_schema() -> None:
                     (inst_id, row["pluggy_item_id"]),
                 )
 
+        # Backfill aggregator items (e.g. MeuPluggy) using persisted account payloads.
+        cur_agg = await conn.execute(load_sql("pluggy/list_aggregator_items.sql"))
+        agg_items = await cur_agg.fetchall()
+        for row in agg_items:
+            if row.get("institution_override"):
+                continue
+            cur_acc = await conn.execute(
+                load_sql("pluggy/list_accounts_raw_by_item.sql"),
+                (row["pluggy_item_id"],),
+            )
+            account_rows = await cur_acc.fetchall()
+            resolved = resolve_institution_from_accounts(account_rows)
+            if resolved:
+                inst_id = await _upsert_resolved_institution(conn, resolved)
+                if inst_id:
+                    await conn.execute(
+                        load_sql("pluggy/update_item_institution.sql"),
+                        (inst_id, row["pluggy_item_id"]),
+                    )
+
         await conn.execute(load_sql("schema/backfill_manual_institutions.sql"))
         await conn.execute(load_sql("schema/backfill_pluggy_users.sql"))
+        await conn.execute(load_sql("institutions/delete_unused_by_slug.sql"), ("meupluggy",))
+        await conn.execute(load_sql("institutions/delete_unused_by_slug.sql"), ("meu-pluggy",))
 
 
 async def _resolve_user_id_from_client_user_id(

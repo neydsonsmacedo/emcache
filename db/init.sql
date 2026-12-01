@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS institutions (
     name VARCHAR(150) NOT NULL,
     slug VARCHAR(100) UNIQUE NOT NULL,
     pluggy_connector_id INTEGER UNIQUE,                 -- NULL para origens manuais (ex: Carteira, Dinheiro)
+    bank_code VARCHAR(10) UNIQUE,                       -- Código COMPE de 3 dígitos (ex: 077, 260, 341, 380)
     kind VARCHAR(30) NOT NULL DEFAULT 'bank',           -- 'bank' | 'wallet' | 'benefit'
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
@@ -70,6 +71,7 @@ CREATE TABLE IF NOT EXISTS pluggy_items (
     pluggy_item_id VARCHAR(100) UNIQUE NOT NULL,
     user_id UUID REFERENCES users(id) ON DELETE SET NULL,
     institution_id UUID REFERENCES institutions(id) ON DELETE SET NULL,
+    institution_override BOOLEAN NOT NULL DEFAULT FALSE,
     connector_id INTEGER,
     connector_name VARCHAR(150),
     status VARCHAR(50) NOT NULL DEFAULT 'UPDATING',
@@ -224,7 +226,10 @@ SELECT
     pt.payment_method,
     pt.merchant_name,
     pi.institution_id,
-    COALESCE(inst.name, pi.connector_name) AS institution_name,
+    COALESCE(
+        inst.name,
+        CASE WHEN pi.connector_id = 200 THEN NULL ELSE pi.connector_name END
+    ) AS institution_name,
     pt.pluggy_account_id AS account_id,
     pa.name AS account_name,
     pt.pluggy_transaction_id,
