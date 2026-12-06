@@ -518,6 +518,65 @@ async def get_user(user_id: UUID | str) -> dict[str, Any] | None:
         return await cur.fetchone()
 
 
+async def get_user_by_email(email: str) -> dict[str, Any] | None:
+    """Fetch a user (including password_hash) by normalized email."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(load_sql("users/get_by_email.sql"), (email.strip(),))
+        return await cur.fetchone()
+
+
+async def get_user_credentials(user_id: UUID | str) -> dict[str, Any] | None:
+    """Fetch a user's credential fields by UUID."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            load_sql("users/get_credentials_by_id.sql"),
+            (str(user_id),),
+        )
+        return await cur.fetchone()
+
+
+async def create_user_with_password(
+    *,
+    name: str,
+    email: str,
+    password_hash: str,
+) -> dict[str, Any]:
+    """Create a new user with email and password hash."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            load_sql("users/create_with_password.sql"),
+            (name.strip(), email.strip(), password_hash),
+        )
+        row = await cur.fetchone()
+        assert row is not None
+        return row
+
+
+async def update_user_credentials(
+    *,
+    user_id: UUID | str,
+    name: str | None,
+    password_hash: str,
+) -> dict[str, Any] | None:
+    """Update a user's display name and password hash."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            load_sql("users/update_credentials.sql"),
+            (name.strip() if name else None, password_hash, str(user_id)),
+        )
+        return await cur.fetchone()
+
+
+async def mark_user_email_verified(user_id: UUID | str) -> dict[str, Any] | None:
+    """Mark a user's email as verified if not already marked."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            load_sql("users/mark_email_verified.sql"),
+            (str(user_id),),
+        )
+        return await cur.fetchone()
+
+
 async def get_user_by_identity(channel: str, external_id: str) -> dict[str, Any] | None:
     """Resolve a user from a channel identity (e.g., telegram + chat_id)."""
     async with pool.connection() as conn:
@@ -718,3 +777,55 @@ async def revoke_auth_token(token_hash: str) -> bool:
     async with pool.connection() as conn:
         cur = await conn.execute(load_sql("auth/revoke_token.sql"), (token_hash,))
         return (await cur.fetchone()) is not None
+
+
+async def create_email_verification_code(
+    *,
+    challenge_id: UUID | str,
+    user_id: UUID | str,
+    purpose: str,
+    code_hash: str,
+    max_attempts: int,
+    expires_at: Any,
+) -> dict[str, Any]:
+    """Invalidate prior unused codes for the same user/purpose and store a new hashed OTP."""
+    async with pool.connection() as conn:
+        await conn.execute(
+            load_sql("auth/invalidate_email_codes.sql"),
+            (str(user_id), purpose),
+        )
+        cur = await conn.execute(
+            load_sql("auth/create_email_code.sql"),
+            (str(challenge_id), str(user_id), purpose, code_hash, max_attempts, expires_at),
+        )
+        row = await cur.fetchone()
+        assert row is not None
+        return row
+
+
+async def get_email_verification_code(challenge_id: UUID | str) -> dict[str, Any] | None:
+    """Fetch an email verification challenge by ID."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(load_sql("auth/get_email_code.sql"), (str(challenge_id),))
+        return await cur.fetchone()
+
+
+async def consume_email_verification_code(
+    *,
+    challenge_id: UUID | str,
+    code_hash: str,
+) -> dict[str, Any] | None:
+    """Atomically consume a valid email verification code, or increment attempt count."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            load_sql("auth/consume_email_code.sql"),
+            (str(challenge_id), code_hash),
+        )
+        row = await cur.fetchone()
+        if row is not None:
+            return row
+        await conn.execute(
+            load_sql("auth/increment_email_code_attempt.sql"),
+            (str(challenge_id),),
+        )
+        return None

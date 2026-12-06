@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { exchangeToken, fetchMe, logoutSession } from '../api/auth';
+import { fetchMe, logoutSession, verifyEmailCode } from '../api/auth';
 import { setAccessToken, setOnUnauthorized } from '../api/client';
 import type { AuthUser } from '../types/auth';
 
@@ -15,7 +15,7 @@ interface AuthContextValue {
   user: AuthUser | null;
   isLoading: boolean;
   isAuthenticated: boolean;
-  loginWithToken: (token: string) => Promise<void>;
+  verifyEmailLogin: (challengeId: string, code: string) => Promise<void>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
 }
@@ -64,10 +64,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [clearSessionState]);
 
-  const loginWithToken = useCallback(async (rawToken: string) => {
-    const token = rawToken.trim();
-    const exchangeResponse = await exchangeToken(token);
-    setAccessToken(exchangeResponse.access_token);
+  const verifyEmailLogin = useCallback(async (challengeId: string, code: string) => {
+    const authResponse = await verifyEmailCode({
+      challenge_id: challengeId,
+      code: code.trim(),
+    });
+    setAccessToken(authResponse.access_token);
     const me = await fetchMe();
     setUser(me);
   }, []);
@@ -92,11 +94,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       isLoading,
       isAuthenticated: user !== null,
-      loginWithToken,
+      verifyEmailLogin,
       logout,
       refreshUser,
     }),
-    [user, isLoading, loginWithToken, logout, refreshUser],
+    [user, isLoading, verifyEmailLogin, logout, refreshUser],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

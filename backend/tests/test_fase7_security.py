@@ -1,4 +1,4 @@
-"""Security, multi-user isolation, and Fase 7 Telegram login link tests."""
+"""Security and multi-user isolation tests."""
 
 import sys
 import types
@@ -68,13 +68,6 @@ def _ensure_stubs() -> None:
         ps_mod.SettingsConfigDict = lambda **kwargs: {}
         sys.modules["pydantic_settings"] = ps_mod
 
-    try:
-        import httpx  # noqa: F401
-    except ModuleNotFoundError:
-        httpx_mod = types.ModuleType("httpx")
-        httpx_mod.AsyncClient = MagicMock()
-        sys.modules["httpx"] = httpx_mod
-
 
 class TestFase7Security(unittest.IsolatedAsyncioTestCase):
     @classmethod
@@ -85,19 +78,6 @@ class TestFase7Security(unittest.IsolatedAsyncioTestCase):
 
         cls.auth_service = auth_service
         cls.HTTPException = fastapi.HTTPException
-
-        # Load telegram_service with lightweight stubs for agent_service if needed.
-        if "app.agent_service" not in sys.modules:
-            try:
-                from app import agent_service  # noqa: F401
-            except ModuleNotFoundError:
-                agent_stub = types.ModuleType("app.agent_service")
-                agent_stub.process_user_message = AsyncMock()
-                sys.modules["app.agent_service"] = agent_stub
-
-        from app import telegram_service  # noqa: E402
-
-        cls.telegram_service = telegram_service
 
     async def test_get_current_user_rejects_missing_session(self) -> None:
         fake_request = types.SimpleNamespace(cookies={})
@@ -146,56 +126,6 @@ class TestFase7Security(unittest.IsolatedAsyncioTestCase):
 
             with self.assertRaises(self.auth_service.AuthError):
                 await self.auth_service.rotate_refresh_token("valid-refresh-1")
-
-    async def test_telegram_entrar_without_public_url(self) -> None:
-        uid = uuid4()
-        msg = {"from": {"first_name": "Neydson", "username": "neydson"}}
-        send_mock = AsyncMock()
-        with (
-            patch.object(self.telegram_service.settings, "public_app_url", ""),
-            patch.object(self.telegram_service.settings, "auth_exchange_token_minutes", 10),
-            patch.object(
-                self.telegram_service.db,
-                "get_or_create_user_by_identity",
-                new=AsyncMock(return_value={"id": uid}),
-            ),
-            patch.object(
-                self.telegram_service.auth_service,
-                "create_exchange_token",
-                new=AsyncMock(return_value=("tok_abc123", object())),
-            ),
-            patch.object(self.telegram_service, "send_message", new=send_mock),
-        ):
-            handled = await self.telegram_service._handle_command(12345, "/entrar", msg)
-            self.assertTrue(handled)
-            sent_text = send_mock.call_args[0][1]
-            self.assertIn("tok_abc123", sent_text)
-            self.assertNotIn("/login?token=", sent_text)
-
-    async def test_telegram_token_with_public_url_sends_clickable_link(self) -> None:
-        uid = uuid4()
-        msg = {"from": {"first_name": "Neydson", "username": "neydson"}}
-        send_mock = AsyncMock()
-        with (
-            patch.object(self.telegram_service.settings, "public_app_url", "https://emcache.com.br/"),
-            patch.object(self.telegram_service.settings, "auth_exchange_token_minutes", 10),
-            patch.object(
-                self.telegram_service.db,
-                "get_or_create_user_by_identity",
-                new=AsyncMock(return_value={"id": uid}),
-            ),
-            patch.object(
-                self.telegram_service.auth_service,
-                "create_exchange_token",
-                new=AsyncMock(return_value=("tok_xyz789", object())),
-            ),
-            patch.object(self.telegram_service, "send_message", new=send_mock),
-        ):
-            handled = await self.telegram_service._handle_command(12345, "/token", msg)
-            self.assertTrue(handled)
-            sent_text = send_mock.call_args[0][1]
-            self.assertIn("https://emcache.com.br/login?token=tok_xyz789", sent_text)
-            self.assertIn("tok_xyz789", sent_text)
 
 
 if __name__ == "__main__":

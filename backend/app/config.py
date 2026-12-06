@@ -53,8 +53,20 @@ class Settings(BaseSettings):
     auth_refresh_token_days: int = 7
     auth_exchange_token_minutes: int = 10
     auth_cookie_secure: bool = False
+    auth_email_code_minutes: int = 10
+    auth_email_code_max_attempts: int = 5
+    auth_email_resend_cooldown_seconds: int = 60
     public_app_url: str = ""
     cors_allowed_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_use_tls: bool = True
+    smtp_use_ssl: bool = False
+
     app_timezone: str = "America/Sao_Paulo"
 
     @property
