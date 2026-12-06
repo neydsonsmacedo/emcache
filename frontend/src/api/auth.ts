@@ -1,12 +1,47 @@
 import { apiClient } from './client';
-import type { AuthTokenResponse, AuthUser } from '../types/auth';
+import type { AuthChallengeResponse, AuthTokenResponse, AuthUser } from '../types/auth';
 
-export function exchangeToken(token: string): Promise<AuthTokenResponse> {
-  return apiClient.post<AuthTokenResponse>(
-    '/api/auth/exchange',
-    { token },
+export function registerAccount(payload: {
+  name: string;
+  email: string;
+  password: string;
+}): Promise<AuthChallengeResponse> {
+  return apiClient.post<AuthChallengeResponse>('/api/auth/register', payload, {
+    skipAuthRefresh: true,
+  });
+}
+
+export function loginWithPassword(payload: {
+  email: string;
+  password: string;
+}): Promise<AuthChallengeResponse> {
+  return apiClient.post<AuthChallengeResponse>('/api/auth/login', payload, {
+    skipAuthRefresh: true,
+  });
+}
+
+export function verifyEmailCode(payload: {
+  challenge_id: string;
+  code: string;
+}): Promise<AuthTokenResponse> {
+  return apiClient.post<AuthTokenResponse>('/api/auth/verify-email-code', payload, {
+    skipAuthRefresh: true,
+  });
+}
+
+export function resendEmailCode(challengeId: string): Promise<AuthChallengeResponse> {
+  return apiClient.post<AuthChallengeResponse>(
+    '/api/auth/resend-code',
+    { challenge_id: challengeId },
     { skipAuthRefresh: true },
   );
+}
+
+export function changePassword(payload: {
+  current_password: string;
+  new_password: string;
+}): Promise<{ ok: boolean }> {
+  return apiClient.post<{ ok: boolean }>('/api/auth/change-password', payload);
 }
 
 export function refreshSession(): Promise<AuthTokenResponse> {

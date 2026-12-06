@@ -8,12 +8,12 @@ import secrets
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app import db
+from app import db, email_service
 from app.config import settings
 
 ACCESS_COOKIE_NAME = "emcache_access"
@@ -28,6 +28,174 @@ class AuthNotConfiguredError(RuntimeError):
 
 class AuthError(Exception):
     """Raised when a temporary or session token is missing, invalid, or expired."""
+
+
+class EmailChallengeCooldownError(AuthError):
+    """Raised when resend is requested before the cooldown period expires."""
+
+    def __init__(self, message: str, retry_after_seconds: int) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+
+
+_SCRYPT_N = 16384
+_SCRYPT_R = 8
+_SCRYPT_P = 1
+_SCRYPT_DKLEN = 32
+_DUMMY_SCRYPT_HASH = "scrypt$00112233445566778899aabbccddeeff$" + ("00" * _SCRYPT_DKLEN)
+
+
+def hash_password(password: str) -> str:
+    """Hash a plaintext password using scrypt with a random 16-byte salt."""
+    salt = secrets.token_bytes(16)
+    derived = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=_SCRYPT_N,
+        r=_SCRYPT_R,
+        p=_SCRYPT_P,
+        dklen=_SCRYPT_DKLEN,
+    )
+    return f"scrypt${salt.hex()}${derived.hex()}"
+
+
+def verify_password(password: str, stored_hash: str | None) -> bool:
+    """Verify a password against a stored scrypt hash in constant time."""
+    candidate_hash = stored_hash or _DUMMY_SCRYPT_HASH
+    try:
+        scheme, salt_hex, digest_hex = candidate_hash.split("$", 2)
+        if scheme != "scrypt":
+            return False
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except (ValueError, TypeError):
+        return False
+
+    actual = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=_SCRYPT_N,
+        r=_SCRYPT_R,
+        p=_SCRYPT_P,
+        dklen=len(expected),
+    )
+    return bool(stored_hash) and hmac.compare_digest(actual, expected)
+
+
+def hash_email_code(challenge_id: UUID | str, code: str) -> str:
+    """Hash a 6-digit email verification code bound to its challenge ID."""
+    secret = _secret_bytes()
+    payload = f"{challenge_id}:{code.strip()}".encode("utf-8")
+    return hmac.new(secret, payload, hashlib.sha256).hexdigest()
+
+
+async def create_and_send_email_challenge(
+    *,
+    user: dict[str, Any],
+    purpose: str,
+) -> tuple[UUID, int]:
+    """Generate a 6-digit OTP, persist its hash, and email it via SMTP."""
+    to_email = str(user.get("email") or "").strip()
+    if not to_email:
+        raise AuthError("Usuário sem e-mail cadastrado")
+
+    ttl_minutes = max(1, settings.auth_email_code_minutes)
+    max_attempts = max(1, settings.auth_email_code_max_attempts)
+    challenge_id = uuid4()
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    expires_at = datetime.now(UTC) + timedelta(minutes=ttl_minutes)
+
+    await db.create_email_verification_code(
+        challenge_id=challenge_id,
+        user_id=user["id"],
+        purpose=purpose,
+        code_hash=hash_email_code(challenge_id, code),
+        max_attempts=max_attempts,
+        expires_at=expires_at,
+    )
+    await email_service.send_verification_code_email(
+        to_email=to_email,
+        code=code,
+        purpose=purpose,
+        ttl_minutes=ttl_minutes,
+    )
+    return challenge_id, ttl_minutes * 60
+
+
+async def verify_email_challenge(
+    *,
+    challenge_id: UUID | str,
+    code: str,
+) -> tuple[dict[str, Any], str, str]:
+    """Validate a 6-digit email code and issue access + refresh tokens."""
+    cleaned_code = (code or "").strip()
+    if len(cleaned_code) != 6 or not cleaned_code.isdigit():
+        raise AuthError("Código de verificação inválido")
+
+    row = await db.consume_email_verification_code(
+        challenge_id=challenge_id,
+        code_hash=hash_email_code(challenge_id, cleaned_code),
+    )
+    if not row:
+        raise AuthError("Código inválido, expirado ou limite de tentativas atingido")
+
+    if row.get("purpose") == "register":
+        await db.mark_user_email_verified(row["user_id"])
+
+    user = await db.get_user(row["user_id"])
+    if not user:
+        raise AuthError("Usuário não encontrado")
+
+    access_token = create_access_token(user["id"])
+    refresh_token, _ = await create_refresh_token(user["id"])
+    return user, access_token, refresh_token
+
+
+async def resend_email_challenge(challenge_id: UUID | str) -> tuple[UUID, int]:
+    """Re-issue a fresh 6-digit code for an active challenge respecting cooldown."""
+    existing = await db.get_email_verification_code(challenge_id)
+    if not existing:
+        raise AuthError("Solicitação de verificação não encontrada")
+
+    cooldown = max(10, settings.auth_email_resend_cooldown_seconds)
+    created_at = existing.get("created_at")
+    if isinstance(created_at, datetime):
+        created_utc = created_at if created_at.tzinfo else created_at.replace(tzinfo=UTC)
+        elapsed = (datetime.now(UTC) - created_utc).total_seconds()
+        if elapsed < cooldown:
+            remaining = max(1, int(cooldown - elapsed))
+            raise EmailChallengeCooldownError(
+                f"Aguarde {remaining}s para reenviar o código.",
+                retry_after_seconds=remaining,
+            )
+
+    user = await db.get_user(existing["user_id"])
+    if not user:
+        raise AuthError("Usuário não encontrado")
+
+    return await create_and_send_email_challenge(
+        user=user,
+        purpose=str(existing.get("purpose") or "login"),
+    )
+
+
+async def change_user_password(
+    *,
+    user_id: UUID | str,
+    current_password: str,
+    new_password: str,
+) -> None:
+    """Verify current password (when set) and update to a new scrypt password hash."""
+    creds = await db.get_user_credentials(user_id)
+    if not creds:
+        raise AuthError("Usuário não encontrado")
+    if creds.get("password_hash") and not verify_password(current_password, creds["password_hash"]):
+        raise AuthError("Senha atual incorreta")
+    await db.update_user_credentials(
+        user_id=user_id,
+        name=None,
+        password_hash=hash_password(new_password),
+    )
 
 
 def _secret_bytes() -> bytes:

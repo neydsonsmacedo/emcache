@@ -38,6 +38,7 @@ import {
   testLLMConfig,
   updateLLMConfig,
 } from '../api/llm';
+import { AccountSecuritySection } from '../components/settings/AccountSecuritySection';
 import { LLMConfigModal } from '../components/settings/LLMConfigModal';
 import type {
   LLMConfig,
@@ -252,6 +253,9 @@ export function SettingsPage() {
           Atualizar tudo
         </button>
       </div>
+
+      {/* Section 0: Account, Telegram Link & Password */}
+      <AccountSecuritySection />
 
       {/* Section 1: LLM Provider Configs */}
       <section className="space-y-4">

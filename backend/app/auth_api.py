@@ -1,13 +1,15 @@
-"""Authentication HTTP routes: temporary token exchange, refresh, logout, and profile."""
+"""Authentication HTTP routes: email/password + 2FA email OTP, refresh, logout, and profile."""
 
+import re
 import time
 from collections import defaultdict, deque
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
-from app import auth_service, db
+from app import auth_service, db, email_service
 from app.config import settings
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -15,6 +17,7 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 _RATE_LIMIT_WINDOW_SECONDS = 60
 _RATE_LIMIT_MAX_ATTEMPTS = 15
 _attempts_by_ip: dict[str, deque[float]] = defaultdict(deque)
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def _enforce_rate_limit(request: Request) -> None:
@@ -29,6 +32,16 @@ def _enforce_rate_limit(request: Request) -> None:
             detail="Muitas tentativas de autenticação. Aguarde um minuto.",
         )
     bucket.append(now)
+
+
+def _normalize_email(raw_email: str) -> str:
+    email = (raw_email or "").strip().lower()
+    if not _EMAIL_RE.match(email) or len(email) > 255:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Informe um e-mail válido.",
+        )
+    return email
 
 
 def _set_session_cookies(response: Response, access_token: str, refresh_token: str) -> None:
@@ -66,24 +79,138 @@ def _public_user(user: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-class ExchangeTokenRequest(BaseModel):
-    token: str = Field(min_length=8, max_length=256)
+class RegisterRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=150)
+    email: str = Field(min_length=5, max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=255)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class VerifyEmailCodeRequest(BaseModel):
+    challenge_id: UUID
+    code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
+
+
+class ResendCodeRequest(BaseModel):
+    challenge_id: UUID
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(default="", max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
 
 
 class RefreshTokenRequest(BaseModel):
     refresh_token: str | None = Field(default=None, min_length=8, max_length=256)
 
 
-@router.post("/exchange")
-async def exchange_token(
-    body: ExchangeTokenRequest,
+@router.post("/register")
+async def register_account(
+    body: RegisterRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Create a new user account and send a 6-digit verification code by email."""
+    _enforce_rate_limit(request)
+    email = _normalize_email(body.email)
+    password_hash = auth_service.hash_password(body.password)
+
+    existing = await db.get_user_by_email(email)
+    if existing and existing.get("email_verified_at") is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Já existe uma conta cadastrada com este e-mail.",
+        )
+
+    if existing:
+        user = await db.update_user_credentials(
+            user_id=existing["id"],
+            name=body.name.strip(),
+            password_hash=password_hash,
+        )
+        assert user is not None
+    else:
+        user = await db.create_user_with_password(
+            name=body.name.strip(),
+            email=email,
+            password_hash=password_hash,
+        )
+
+    try:
+        challenge_id, expires_in = await auth_service.create_and_send_email_challenge(
+            user=user,
+            purpose="register",
+        )
+    except auth_service.AuthNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except email_service.EmailNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except email_service.EmailDeliveryError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {
+        "challenge_id": str(challenge_id),
+        "expires_in": expires_in,
+        "cooldown_seconds": max(10, settings.auth_email_resend_cooldown_seconds),
+        "detail": "Código de verificação enviado para o seu e-mail.",
+    }
+
+
+@router.post("/login")
+async def login_with_password(
+    body: LoginRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Verify email and password, then send a 6-digit 2FA verification code by email."""
+    _enforce_rate_limit(request)
+    email = _normalize_email(body.email)
+    user = await db.get_user_by_email(email)
+    stored_hash = user.get("password_hash") if user else None
+    password_ok = auth_service.verify_password(body.password, stored_hash)
+
+    if not user or not password_ok:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="E-mail ou senha inválidos.",
+        )
+
+    purpose = "login" if user.get("email_verified_at") is not None else "register"
+    try:
+        challenge_id, expires_in = await auth_service.create_and_send_email_challenge(
+            user=user,
+            purpose=purpose,
+        )
+    except auth_service.AuthNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except email_service.EmailNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except email_service.EmailDeliveryError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {
+        "challenge_id": str(challenge_id),
+        "expires_in": expires_in,
+        "cooldown_seconds": max(10, settings.auth_email_resend_cooldown_seconds),
+        "detail": "Código de verificação enviado para o seu e-mail.",
+    }
+
+
+@router.post("/verify-email-code")
+async def verify_email_code(
+    body: VerifyEmailCodeRequest,
     request: Request,
     response: Response,
 ) -> dict[str, Any]:
-    """Exchange a one-time temporary token for a short-lived session."""
+    """Validate the 6-digit email OTP and start an authenticated session."""
     _enforce_rate_limit(request)
     try:
-        user, access_token, refresh_token = await auth_service.exchange_login_token(body.token)
+        user, access_token, refresh_token = await auth_service.verify_email_challenge(
+            challenge_id=body.challenge_id,
+            code=body.code,
+        )
     except auth_service.AuthNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except auth_service.AuthError as exc:
@@ -96,6 +223,55 @@ async def exchange_token(
         "expires_in": max(1, settings.auth_access_token_minutes) * 60,
         "user": _public_user(user),
     }
+
+
+@router.post("/resend-code")
+async def resend_email_code(
+    body: ResendCodeRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Re-send a fresh 6-digit verification code after cooldown."""
+    _enforce_rate_limit(request)
+    try:
+        challenge_id, expires_in = await auth_service.resend_email_challenge(body.challenge_id)
+    except auth_service.EmailChallengeCooldownError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+    except auth_service.AuthNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except auth_service.AuthError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except email_service.EmailNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except email_service.EmailDeliveryError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {
+        "challenge_id": str(challenge_id),
+        "expires_in": expires_in,
+        "cooldown_seconds": max(10, settings.auth_email_resend_cooldown_seconds),
+        "detail": "Novo código enviado para o seu e-mail.",
+    }
+
+
+@router.post("/change-password")
+async def change_password(
+    body: ChangePasswordRequest,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
+) -> dict[str, bool]:
+    """Update the authenticated user's password."""
+    try:
+        await auth_service.change_user_password(
+            user_id=current_user["id"],
+            current_password=body.current_password,
+            new_password=body.new_password,
+        )
+    except auth_service.AuthError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return {"ok": True}
 
 
 @router.post("/refresh")
@@ -151,6 +327,7 @@ async def get_me(
     identities = await db.list_user_identities(current_user["id"])
     return {
         **_public_user(current_user),
+        "telegram_linked": any(ident.get("channel") == "telegram" for ident in identities),
         "identities": [
             {
                 "channel": ident["channel"],

@@ -9,9 +9,25 @@ CREATE TABLE IF NOT EXISTS users (
     name VARCHAR(150),
     email VARCHAR(255) UNIQUE,
     password_hash TEXT,
+    email_verified_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS email_verification_codes (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    purpose VARCHAR(20) NOT NULL DEFAULT 'login',
+    code_hash VARCHAR(64) NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_codes_user_purpose ON email_verification_codes (user_id, purpose);
+CREATE INDEX IF NOT EXISTS idx_email_codes_expires ON email_verification_codes (expires_at);
 
 CREATE TABLE IF NOT EXISTS auth_tokens (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
