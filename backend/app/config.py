@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     auth_refresh_token_days: int = 7
     auth_exchange_token_minutes: int = 10
     auth_cookie_secure: bool = False
+    public_app_url: str = ""
     cors_allowed_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     app_timezone: str = "America/Sao_Paulo"
 
