@@ -120,12 +120,23 @@ async def _handle_command(chat_id: int, text: str, msg: dict[str, Any]) -> bool:
         )
         raw_token, _ = await auth_service.create_exchange_token(user["id"])
         ttl = max(1, settings.auth_exchange_token_minutes)
-        await send_message(
-            chat_id,
-            f"Seu token temporário de acesso (válido por {ttl} min, uso único):\n\n"
-            f"{raw_token}\n\n"
-            "Cole esse código na tela de login do painel web. Não compartilhe com ninguém.",
-        )
+        public_url = settings.public_app_url.strip().rstrip("/")
+        if public_url:
+            login_url = f"{public_url}/login?token={raw_token}"
+            await send_message(
+                chat_id,
+                f"Acesse seu painel web (link válido por {ttl} min, uso único):\n\n"
+                f"{login_url}\n\n"
+                f"Ou cole o token manualmente:\n{raw_token}\n\n"
+                "Não compartilhe com ninguém.",
+            )
+        else:
+            await send_message(
+                chat_id,
+                f"Seu token temporário de acesso (válido por {ttl} min, uso único):\n\n"
+                f"{raw_token}\n\n"
+                "Cole esse código na tela de login do painel web. Não compartilhe com ninguém.",
+            )
         return True
     return False
 
