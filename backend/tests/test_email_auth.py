@@ -202,6 +202,55 @@ class TestEmailAuth(unittest.IsolatedAsyncioTestCase):
             link_mock.assert_awaited_once()
             self.assertIn("vinculada", send_mock.call_args[0][1])
 
+    async def test_reset_password_with_email_code(self) -> None:
+        uid = uuid4()
+        challenge_id = uuid4()
+        update_mock = AsyncMock()
+        mark_mock = AsyncMock()
+
+        with (
+            patch.object(self.auth_service.settings, "auth_secret_key", "super-secret-test-key"),
+            patch.object(
+                self.auth_service.db,
+                "get_email_verification_code",
+                new=AsyncMock(return_value={"user_id": uid, "purpose": "reset_password"}),
+            ),
+            patch.object(
+                self.auth_service.db,
+                "consume_email_verification_code",
+                new=AsyncMock(return_value={"user_id": uid, "purpose": "reset_password"}),
+            ),
+            patch.object(self.auth_service.db, "update_user_credentials", new=update_mock),
+            patch.object(self.auth_service.db, "mark_user_email_verified", new=mark_mock),
+        ):
+            await self.auth_service.reset_password_with_email_code(
+                challenge_id=challenge_id,
+                code="123456",
+                new_password="NovaSenha!2026",
+            )
+            update_mock.assert_awaited_once()
+            kwargs = update_mock.call_args.kwargs
+            self.assertEqual(kwargs["user_id"], uid)
+            self.assertIsNone(kwargs["name"])
+            self.assertTrue(self.auth_service.verify_password("NovaSenha!2026", kwargs["password_hash"]))
+            mark_mock.assert_awaited_once_with(uid)
+
+        # Login challenge cannot be used to reset password
+        with (
+            patch.object(self.auth_service.settings, "auth_secret_key", "super-secret-test-key"),
+            patch.object(
+                self.auth_service.db,
+                "get_email_verification_code",
+                new=AsyncMock(return_value={"user_id": uid, "purpose": "login"}),
+            ),
+        ):
+            with self.assertRaises(self.auth_service.AuthError):
+                await self.auth_service.reset_password_with_email_code(
+                    challenge_id=challenge_id,
+                    code="123456",
+                    new_password="NovaSenha!2026",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

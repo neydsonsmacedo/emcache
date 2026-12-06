@@ -4,7 +4,7 @@ import re
 import time
 from collections import defaultdict, deque
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
@@ -101,6 +101,16 @@ class ResendCodeRequest(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(default="", max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=255)
+
+
+class ResetPasswordRequest(BaseModel):
+    challenge_id: UUID
+    code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
     new_password: str = Field(min_length=8, max_length=128)
 
 
@@ -254,6 +264,72 @@ async def resend_email_code(
         "expires_in": expires_in,
         "cooldown_seconds": max(10, settings.auth_email_resend_cooldown_seconds),
         "detail": "Novo código enviado para o seu e-mail.",
+    }
+
+
+@router.post("/forgot-password")
+async def forgot_password(
+    body: ForgotPasswordRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Send a 6-digit password-reset OTP to the user's email if the account exists."""
+    _enforce_rate_limit(request)
+    email = _normalize_email(body.email)
+    user = await db.get_user_by_email(email)
+
+    ttl_seconds = max(1, settings.auth_email_code_minutes) * 60
+    cooldown_seconds = max(10, settings.auth_email_resend_cooldown_seconds)
+    generic_detail = "Se o e-mail estiver cadastrado, enviaremos um código de recuperação."
+
+    if not user:
+        return {
+            "challenge_id": str(uuid4()),
+            "expires_in": ttl_seconds,
+            "cooldown_seconds": cooldown_seconds,
+            "detail": generic_detail,
+        }
+
+    try:
+        challenge_id, expires_in = await auth_service.create_and_send_email_challenge(
+            user=user,
+            purpose="reset_password",
+        )
+    except auth_service.AuthNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except email_service.EmailNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except email_service.EmailDeliveryError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {
+        "challenge_id": str(challenge_id),
+        "expires_in": expires_in,
+        "cooldown_seconds": cooldown_seconds,
+        "detail": generic_detail,
+    }
+
+
+@router.post("/reset-password")
+async def reset_password(
+    body: ResetPasswordRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Validate the 6-digit email OTP and set a new password."""
+    _enforce_rate_limit(request)
+    try:
+        await auth_service.reset_password_with_email_code(
+            challenge_id=body.challenge_id,
+            code=body.code,
+            new_password=body.new_password,
+        )
+    except auth_service.AuthNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except auth_service.AuthError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return {
+        "ok": True,
+        "detail": "Senha redefinida com sucesso. Faça login com a nova senha.",
     }
 
 

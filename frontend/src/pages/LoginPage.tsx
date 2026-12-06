@@ -13,14 +13,20 @@ import {
   User,
 } from 'lucide-react';
 import { useAuth } from '../auth/AuthContext';
-import { loginWithPassword, registerAccount, resendEmailCode } from '../api/auth';
+import {
+  forgotPassword,
+  loginWithPassword,
+  registerAccount,
+  resendEmailCode,
+  resetPassword,
+} from '../api/auth';
 import { ApiError } from '../api/client';
 
 interface LocationState {
   from?: { pathname?: string };
 }
 
-type AuthMode = 'login' | 'register';
+type AuthMode = 'login' | 'register' | 'forgot';
 
 interface ChallengeState {
   challengeId: string;
@@ -97,7 +103,7 @@ export function LoginPage() {
         setError('As senhas não conferem.');
         return;
       }
-    } else if (!password) {
+    } else if (mode === 'login' && !password) {
       setError('Informe sua senha.');
       return;
     }
@@ -111,10 +117,12 @@ export function LoginPage() {
               email: normalizedEmail,
               password,
             })
-          : await loginWithPassword({
-              email: normalizedEmail,
-              password,
-            });
+          : mode === 'forgot'
+            ? await forgotPassword({ email: normalizedEmail })
+            : await loginWithPassword({
+                email: normalizedEmail,
+                password,
+              });
 
       setChallenge({
         challengeId: response.challenge_id,
@@ -124,6 +132,10 @@ export function LoginPage() {
       });
       setResendCooldown(response.cooldown_seconds || 60);
       setCode('');
+      if (mode === 'forgot') {
+        setPassword('');
+        setConfirmPassword('');
+      }
       setInfo(response.detail);
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -146,12 +158,37 @@ export function LoginPage() {
       return;
     }
 
+    if (challenge.mode === 'forgot') {
+      if (password.length < 8) {
+        setError('A nova senha deve ter pelo menos 8 caracteres.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('As senhas não conferem.');
+        return;
+      }
+    }
+
     setSubmitting(true);
     setError(null);
     setInfo(null);
     try {
-      await verifyEmailLogin(challenge.challengeId, cleaned);
-      navigate(destination, { replace: true });
+      if (challenge.mode === 'forgot') {
+        const res = await resetPassword({
+          challenge_id: challenge.challengeId,
+          code: cleaned,
+          new_password: password,
+        });
+        setChallenge(null);
+        setMode('login');
+        setCode('');
+        setPassword('');
+        setConfirmPassword('');
+        setInfo(res.detail);
+      } else {
+        await verifyEmailLogin(challenge.challengeId, cleaned);
+        navigate(destination, { replace: true });
+      }
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         setError(err.detail);
@@ -204,7 +241,7 @@ export function LoginPage() {
           </div>
         </div>
 
-        {!challenge && (
+        {!challenge && mode !== 'forgot' && (
           <div className="mb-6 grid grid-cols-2 rounded-xl border border-slate-800 bg-slate-950/70 p-1">
             <button
               type="button"
@@ -290,24 +327,37 @@ export function LoginPage() {
               </div>
             </div>
 
-            <div>
-              <label htmlFor="auth-password" className="mb-1.5 block text-xs font-medium text-slate-300">
-                Senha
-              </label>
-              <div className="relative">
-                <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
-                <input
-                  id="auth-password"
-                  type="password"
-                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  disabled={submitting}
-                  placeholder={mode === 'register' ? 'Mínimo de 8 caracteres' : 'Sua senha'}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950/80 py-2.5 pl-10 pr-4 text-sm text-white placeholder-slate-500 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-60"
-                />
+            {mode !== 'forgot' && (
+              <div>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <label htmlFor="auth-password" className="block text-xs font-medium text-slate-300">
+                    Senha
+                  </label>
+                  {mode === 'login' && (
+                    <button
+                      type="button"
+                      onClick={() => switchMode('forgot')}
+                      className="text-xs font-medium text-emerald-400 transition hover:text-emerald-300"
+                    >
+                      Esqueci minha senha
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                  <input
+                    id="auth-password"
+                    type="password"
+                    autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    disabled={submitting}
+                    placeholder={mode === 'register' ? 'Mínimo de 8 caracteres' : 'Sua senha'}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950/80 py-2.5 pl-10 pr-4 text-sm text-white placeholder-slate-500 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-60"
+                  />
+                </div>
               </div>
-            </div>
+            )}
 
             {mode === 'register' && (
               <div>
@@ -345,11 +395,28 @@ export function LoginPage() {
                 </>
               ) : (
                 <>
-                  {mode === 'register' ? 'Criar conta e enviar código' : 'Continuar'}
+                  {mode === 'register'
+                    ? 'Criar conta e enviar código'
+                    : mode === 'forgot'
+                      ? 'Enviar código de recuperação'
+                      : 'Continuar'}
                   <ArrowRight className="h-4 w-4" />
                 </>
               )}
             </button>
+
+            {mode === 'forgot' && (
+              <div className="pt-1 text-center">
+                <button
+                  type="button"
+                  onClick={() => switchMode('login')}
+                  className="inline-flex items-center gap-1.5 text-xs text-slate-400 transition hover:text-white"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  Voltar para o login
+                </button>
+              </div>
+            )}
           </form>
         ) : (
           <form onSubmit={handleVerifyCodeSubmit} className="space-y-4">
@@ -379,6 +446,51 @@ export function LoginPage() {
               </div>
             </div>
 
+            {challenge.mode === 'forgot' && (
+              <>
+                <div>
+                  <label htmlFor="reset-new-password" className="mb-1.5 block text-xs font-medium text-slate-300">
+                    Nova senha
+                  </label>
+                  <div className="relative">
+                    <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                    <input
+                      id="reset-new-password"
+                      type="password"
+                      autoComplete="new-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      disabled={submitting}
+                      placeholder="Mínimo de 8 caracteres"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950/80 py-2.5 pl-10 pr-4 text-sm text-white placeholder-slate-500 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-60"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="reset-confirm-password"
+                    className="mb-1.5 block text-xs font-medium text-slate-300"
+                  >
+                    Confirmar nova senha
+                  </label>
+                  <div className="relative">
+                    <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                    <input
+                      id="reset-confirm-password"
+                      type="password"
+                      autoComplete="new-password"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      disabled={submitting}
+                      placeholder="Repita a nova senha"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950/80 py-2.5 pl-10 pr-4 text-sm text-white placeholder-slate-500 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-60"
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+
             <button
               type="submit"
               disabled={submitting}
@@ -387,11 +499,11 @@ export function LoginPage() {
               {submitting ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Verificando código...
+                  {challenge.mode === 'forgot' ? 'Redefinindo senha...' : 'Verificando código...'}
                 </>
               ) : (
                 <>
-                  Confirmar e entrar
+                  {challenge.mode === 'forgot' ? 'Redefinir senha' : 'Confirmar e entrar'}
                   <ArrowRight className="h-4 w-4" />
                 </>
               )}

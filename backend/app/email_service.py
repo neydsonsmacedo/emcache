@@ -59,7 +59,12 @@ async def send_verification_code_email(
 ) -> None:
     """Send a 6-digit verification code email asynchronously via SMTP."""
     host, port, sender = _ensure_smtp_configured()
-    action_label = "criação da sua conta" if purpose == "register" else "acesso à sua conta"
+    if purpose == "register":
+        action_label = "criação da sua conta"
+    elif purpose == "reset_password":
+        action_label = "redefinição da sua senha"
+    else:
+        action_label = "acesso à sua conta"
 
     msg = EmailMessage()
     msg["Subject"] = f"Seu código de verificação emcache: {code}"

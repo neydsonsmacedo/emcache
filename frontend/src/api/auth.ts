@@ -44,6 +44,22 @@ export function changePassword(payload: {
   return apiClient.post<{ ok: boolean }>('/api/auth/change-password', payload);
 }
 
+export function forgotPassword(payload: { email: string }): Promise<AuthChallengeResponse> {
+  return apiClient.post<AuthChallengeResponse>('/api/auth/forgot-password', payload, {
+    skipAuthRefresh: true,
+  });
+}
+
+export function resetPassword(payload: {
+  challenge_id: string;
+  code: string;
+  new_password: string;
+}): Promise<{ ok: boolean; detail: string }> {
+  return apiClient.post<{ ok: boolean; detail: string }>('/api/auth/reset-password', payload, {
+    skipAuthRefresh: true,
+  });
+}
+
 export function refreshSession(): Promise<AuthTokenResponse> {
   return apiClient.post<AuthTokenResponse>('/api/auth/refresh', undefined, {
     skipAuthRefresh: true,
