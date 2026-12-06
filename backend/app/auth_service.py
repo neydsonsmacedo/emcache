@@ -136,7 +136,7 @@ async def verify_email_challenge(
         challenge_id=challenge_id,
         code_hash=hash_email_code(challenge_id, cleaned_code),
     )
-    if not row:
+    if not row or row.get("purpose") == "reset_password":
         raise AuthError("Código inválido, expirado ou limite de tentativas atingido")
 
     if row.get("purpose") == "register":
@@ -177,6 +177,36 @@ async def resend_email_challenge(challenge_id: UUID | str) -> tuple[UUID, int]:
         user=user,
         purpose=str(existing.get("purpose") or "login"),
     )
+
+
+async def reset_password_with_email_code(
+    *,
+    challenge_id: UUID | str,
+    code: str,
+    new_password: str,
+) -> None:
+    """Validate a reset-password email OTP and update the user's scrypt password hash."""
+    cleaned_code = (code or "").strip()
+    if len(cleaned_code) != 6 or not cleaned_code.isdigit():
+        raise AuthError("Código de verificação inválido")
+
+    existing = await db.get_email_verification_code(challenge_id)
+    if not existing or existing.get("purpose") != "reset_password":
+        raise AuthError("Código inválido, expirado ou limite de tentativas atingido")
+
+    row = await db.consume_email_verification_code(
+        challenge_id=challenge_id,
+        code_hash=hash_email_code(challenge_id, cleaned_code),
+    )
+    if not row:
+        raise AuthError("Código inválido, expirado ou limite de tentativas atingido")
+
+    await db.update_user_credentials(
+        user_id=row["user_id"],
+        name=None,
+        password_hash=hash_password(new_password),
+    )
+    await db.mark_user_email_verified(row["user_id"])
 
 
 async def change_user_password(
