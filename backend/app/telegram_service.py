@@ -7,7 +7,7 @@ from uuid import UUID
 
 import httpx
 
-from app import agent_service, db
+from app import agent_service, db, llm_registry
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -20,9 +20,29 @@ WELCOME = (
     "Olá! Eu sou o Otto, seu assistente financeiro. 💰\n"
     "Envie gastos por texto, áudio ou foto de comprovante "
     "(ex.: \"Gastei 50 reais no mercado no débito\") e pergunte sobre saldo e gastos.\n\n"
-    "Já usa o EmCache pelo site? Vincule esta conversa à sua conta com:\n"
+    "Para começar a conversar, cadastre sua própria chave de API de LLM em "
+    "Configurações no site do EmCache e vincule esta conversa à sua conta com:\n"
     "/vincular SEU_ID_DE_USUARIO"
 )
+
+
+def _missing_llm_reply(exc: llm_registry.LLMNotConfiguredError) -> str:
+    app_url = (settings.public_app_url or "").strip().rstrip("/")
+    settings_hint = f"{app_url}/settings" if app_url else "Configurações no site do EmCache"
+    if exc.capability == "vision":
+        return (
+            "Você ainda não configurou um modelo de visão no seu provedor de LLM.\n"
+            f"Adicione um modelo de visão em {settings_hint} ou envie os dados do comprovante em texto."
+        )
+    if exc.capability == "transcription":
+        return (
+            "Você ainda não configurou um modelo de transcrição no seu provedor de LLM.\n"
+            f"Adicione um modelo de transcrição em {settings_hint} ou envie sua mensagem em texto."
+        )
+    return (
+        "Para usar o Otto, você precisa cadastrar sua própria chave de API de LLM.\n"
+        f"Acesse {settings_hint}, adicione seu provedor e vincule esta conversa com /vincular SEU_ID_DE_USUARIO."
+    )
 
 
 class TelegramNotConfiguredError(RuntimeError):
@@ -163,6 +183,8 @@ async def process_update(update: dict[str, Any]) -> None:
             media=media,
         )
         await send_message(chat_id, response.reply)
+    except llm_registry.LLMNotConfiguredError as exc:
+        await send_message(chat_id, _missing_llm_reply(exc))
     except Exception:
         logger.exception("Erro ao processar update do Telegram")
         try:

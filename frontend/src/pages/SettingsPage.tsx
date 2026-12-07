@@ -302,18 +302,28 @@ export function SettingsPage() {
             Carregando configurações de LLM...
           </div>
         ) : configs.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-700 bg-slate-900/50 p-6 text-center">
-            <Bot className="mx-auto h-9 w-9 text-slate-500" />
-            <p className="mt-2 text-sm font-medium text-white">
-              Nenhum provedor personalizado cadastrado
+          <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-6 text-center">
+            <Bot className="mx-auto h-9 w-9 text-amber-400" />
+            <p className="mt-2 text-sm font-semibold text-amber-200">
+              Nenhum provedor de LLM configurado
             </p>
-            <p className="mt-1 text-xs text-slate-400">
-              Enquanto não houver provedores próprios, o agente utiliza a configuração padrão do
-              servidor.
+            <p className="mt-1 text-xs text-amber-100/80">
+              Para conversar com o Otto (Web ou Telegram), é obrigatório cadastrar pelo menos um
+              provedor ativo com sua própria chave de API.
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="space-y-4">
+            {!configs.some((c) => c.is_active) && (
+              <div className="flex items-start gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-200">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                <span>
+                  Todos os seus provedores estão inativos. O Otto está pausado até que você ative
+                  ao menos um provedor abaixo.
+                </span>
+              </div>
+            )}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             {configs.map((cfg) => {
               const testRes = testResults[cfg.id];
               return (
@@ -435,6 +445,7 @@ export function SettingsPage() {
                 </div>
               );
             })}
+            </div>
           </div>
         )}
       </section>

@@ -69,6 +69,8 @@ async def _normalize_input(
         return text, "text", None
     if media.kind == "audio":
         chain = await llm_registry.resolve_llm_chain(user_id, "transcription")
+        if not chain:
+            raise llm_registry.LLMNotConfiguredError("transcription")
         transcript = await llm_client.transcribe_audio(
             media.data,
             chain=chain,
@@ -79,6 +81,8 @@ async def _normalize_input(
         return transcript, "audio", transcript
     if media.kind == "image":
         chain = await llm_registry.resolve_llm_chain(user_id, "vision")
+        if not chain:
+            raise llm_registry.LLMNotConfiguredError("vision")
         description = await llm_client.describe_image(
             media.data,
             chain=chain,
@@ -183,10 +187,16 @@ async def _handle(
     session_id = session["id"]
     recorder.session_id = str(session_id)
 
+    chat_chain = await llm_registry.resolve_llm_chain(user_id, "chat")
+    if not chat_chain:
+        raise llm_registry.LLMNotConfiguredError("chat")
+
     try:
         text, input_type, transcript = await _normalize_input(
             message, media, user_id=user_id, recorder=recorder
         )
+    except llm_registry.LLMNotConfiguredError:
+        raise
     except (llm_client.LLMError, ValueError) as exc:
         logger.warning("Falha ao processar mídia: %s", exc)
         recorder.status = "error"
@@ -231,10 +241,7 @@ async def _handle(
     reply = ""
 
     try:
-        chain = await llm_registry.resolve_llm_chain(user_id, "chat")
-        if not chain:
-            raise llm_client.LLMError("Nenhum provedor de LLM configurado")
-        models = [llm_client.build_chat_model(t, "chat", index=i) for i, t in enumerate(chain)]
+        models = [llm_client.build_chat_model(t, "chat", index=i) for i, t in enumerate(chat_chain)]
         middleware = [ModelFallbackMiddleware(*models[1:])] if len(models) > 1 else []
         agent = create_agent(
             models[0],

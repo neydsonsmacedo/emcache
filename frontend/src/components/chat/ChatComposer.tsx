@@ -20,6 +20,9 @@ export interface ComposerAttachment {
 interface ChatComposerProps {
   disabled?: boolean;
   sending?: boolean;
+  hasVision?: boolean;
+  hasTranscription?: boolean;
+  placeholder?: string;
   onSend: (payload: { message: string; attachment: ComposerAttachment | null }) => Promise<void>;
 }
 
@@ -67,7 +70,14 @@ function extensionForMime(mime: string): string {
   return 'webm';
 }
 
-export function ChatComposer({ disabled = false, sending = false, onSend }: ChatComposerProps) {
+export function ChatComposer({
+  disabled = false,
+  sending = false,
+  hasVision = true,
+  hasTranscription = true,
+  placeholder,
+  onSend,
+}: ChatComposerProps) {
   const [text, setText] = useState('');
   const [attachment, setAttachment] = useState<ComposerAttachment | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -122,6 +132,14 @@ export function ChatComposer({ disabled = false, sending = false, onSend }: Chat
 
     try {
       const { kind } = validateChatAttachment(file);
+      if (kind === 'image' && !hasVision) {
+        setError('Configure um modelo de visão em Configurações para analisar imagens.');
+        return;
+      }
+      if (kind === 'audio' && !hasTranscription) {
+        setError('Configure um modelo de transcrição em Configurações para enviar áudios.');
+        return;
+      }
       if (attachment?.previewUrl) {
         URL.revokeObjectURL(attachment.previewUrl);
       }
@@ -134,6 +152,10 @@ export function ChatComposer({ disabled = false, sending = false, onSend }: Chat
 
   async function startRecording() {
     setError(null);
+    if (!hasTranscription) {
+      setError('Configure um modelo de transcrição em Configurações para enviar áudios.');
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
       setError('Gravação de áudio não é suportada neste navegador.');
       return;
@@ -379,7 +401,7 @@ export function ChatComposer({ disabled = false, sending = false, onSend }: Chat
             onChange={(e) => setText(e.target.value)}
             onKeyDown={handleKeyDown}
             disabled={disabled || sending || isRecording}
-            placeholder="Digite um gasto, receita ou dúvida financeira..."
+            placeholder={placeholder ?? 'Digite um gasto, receita ou dúvida financeira...'}
             className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-1.5 text-sm text-slate-100 placeholder-slate-500 focus:outline-none disabled:opacity-60"
           />
 

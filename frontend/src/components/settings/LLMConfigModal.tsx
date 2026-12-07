@@ -26,7 +26,6 @@ const PROVIDER_PRESETS: Array<{ value: string; label: string; defaultBaseUrl: st
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
   },
   { value: 'deepseek', label: 'DeepSeek', defaultBaseUrl: 'https://api.deepseek.com/v1' },
-  { value: 'ollama', label: 'Ollama (Local)', defaultBaseUrl: 'http://localhost:11434/v1' },
   { value: 'custom', label: 'Outro (OpenAI-compatible)', defaultBaseUrl: '' },
 ];
 
@@ -213,6 +212,9 @@ export function LLMConfigModal({
               placeholder="https://api.openai.com/v1"
               className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
             />
+            <p className="mt-1 text-[11px] text-slate-500">
+              Informe uma URL HTTPS pública compatível com a API OpenAI.
+            </p>
           </div>
 
           <div>

@@ -1,8 +1,12 @@
-"""LLM provider resolution (fallback chain), per-user configs and API-key encryption."""
+"""Per-user LLM provider resolution (BYOK), anti-SSRF validation and API-key encryption."""
 
+import ipaddress
 import logging
+import re
+import socket
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 from uuid import UUID
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -15,9 +19,49 @@ logger = logging.getLogger(__name__)
 
 CAPABILITIES = ("chat", "vision", "transcription")
 
+_MISSING_CAPABILITY_MESSAGES = {
+    "chat": "Nenhum provedor de LLM ativo configurado. Acesse Configurações para cadastrar sua própria chave de API.",
+    "vision": "Nenhum modelo de visão configurado. Adicione um modelo de visão no seu provedor em Configurações para analisar imagens.",
+    "transcription": "Nenhum modelo de transcrição configurado. Adicione um modelo de transcrição no seu provedor em Configurações para enviar áudios.",
+}
+
+_BLOCKED_HOSTS = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "postgres",
+        "backend",
+        "frontend",
+        "redis",
+        "db",
+        "metadata.google.internal",
+    }
+)
+_BLOCKED_SUFFIXES = (".local", ".internal", ".localhost")
+
+_SENSITIVE_PATTERNS = (
+    re.compile(r"Bearer\s+\S+", re.IGNORECASE),
+    re.compile(r"sk-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"gsk_[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"AIza[A-Za-z0-9_\-]{10,}"),
+    re.compile(r"xi-api-key[:=]\s*\S+", re.IGNORECASE),
+    re.compile(r"api[_-]?key[:=]\s*\S+", re.IGNORECASE),
+)
+
 
 class LLMError(RuntimeError):
     pass
+
+
+class LLMNotConfiguredError(LLMError):
+    def __init__(self, capability: str = "chat", message: str | None = None):
+        self.capability = capability
+        super().__init__(
+            message
+            or _MISSING_CAPABILITY_MESSAGES.get(
+                capability, "Nenhum provedor de LLM configurado."
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -29,7 +73,7 @@ class LLMTarget:
     vision_model: str | None = None
     transcription_model: str | None = None
     config_id: UUID | None = None
-    source: str = "env"  # 'user' | 'env' | 'env_fallback'
+    source: str = "user"
 
     def model_for(self, capability: str) -> str | None:
         if capability not in CAPABILITIES:
@@ -40,7 +84,65 @@ class LLMTarget:
         return (self.base_url.rstrip("/"), self.model_for(capability), self.api_key)
 
 
-# --------------------------------------------------------------------------- crypto
+# --------------------------------------------------------------------------- security & crypto
+
+
+def sanitize_error_text(text: str | None, max_len: int = 300) -> str | None:
+    """Redact potential API keys/tokens from error messages before logging or returning."""
+    if not text:
+        return None
+    cleaned = text
+    for pattern in _SENSITIVE_PATTERNS:
+        cleaned = pattern.sub("[REDACTED]", cleaned)
+    return cleaned[:max_len]
+
+
+def validate_base_url(base_url: str, *, allow_private: bool | None = None) -> str:
+    """Validate an LLM provider base URL against SSRF and unsafe schemes."""
+    url = (base_url or "").strip()
+    if not url:
+        raise ValueError("Base URL obrigatória")
+
+    parsed = urlparse(url)
+    allow = settings.llm_allow_private_base_urls if allow_private is None else allow_private
+    allowed_schemes = {"http", "https"} if allow else {"https"}
+    if parsed.scheme.lower() not in allowed_schemes:
+        msg = "Base URL deve usar HTTPS" if not allow else "Base URL deve usar HTTP ou HTTPS"
+        raise ValueError(msg)
+
+    if not parsed.hostname:
+        raise ValueError("Base URL inválida: host ausente")
+
+    if parsed.username or parsed.password:
+        raise ValueError("Base URL não deve conter credenciais embutidas")
+
+    if not allow:
+        host = parsed.hostname.rstrip(".").lower()
+        if host in _BLOCKED_HOSTS or host.endswith(_BLOCKED_SUFFIXES):
+            raise ValueError("Base URL aponta para endereço privado ou restrito")
+
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+
+        if ip is not None:
+            if not ip.is_global:
+                raise ValueError("Base URL aponta para endereço privado ou restrito")
+        else:
+            try:
+                addr_infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            except socket.gaierror as exc:
+                raise ValueError("Não foi possível resolver o host da Base URL") from exc
+            if not addr_infos:
+                raise ValueError("Não foi possível resolver o host da Base URL")
+            for _, _, _, _, sockaddr in addr_infos:
+                ip_str = str(sockaddr[0]).split("%")[0]
+                resolved_ip = ipaddress.ip_address(ip_str)
+                if not resolved_ip.is_global:
+                    raise ValueError("Base URL aponta para endereço privado ou restrito")
+
+    return url
 
 
 def _fernet() -> Fernet:
@@ -51,6 +153,11 @@ def _fernet() -> Fernet:
         return Fernet(key.encode())
     except ValueError as exc:
         raise LLMError("LLM_KEYS_ENCRYPTION_KEY inválida (use Fernet.generate_key())") from exc
+
+
+def validate_encryption_key() -> None:
+    """Fail-fast check that LLM_KEYS_ENCRYPTION_KEY is present and valid."""
+    _fernet()
 
 
 def encrypt_api_key(api_key: str) -> str:
@@ -65,45 +172,6 @@ def decrypt_api_key(token: str) -> str:
 
 
 # --------------------------------------------------------------------------- chain
-
-
-def _env_targets() -> list[LLMTarget]:
-    targets: list[LLMTarget] = []
-    if settings.elevenlabs_api_key and settings.elevenlabs_transcription_model:
-        targets.append(
-            LLMTarget(
-                provider="elevenlabs",
-                base_url=settings.elevenlabs_base_url,
-                api_key=settings.elevenlabs_api_key,
-                transcription_model=settings.elevenlabs_transcription_model,
-                source="env",
-            )
-        )
-    if settings.llm_api_key:
-        targets.append(
-            LLMTarget(
-                provider=settings.llm_provider,
-                base_url=settings.llm_base_url,
-                api_key=settings.llm_api_key,
-                chat_model=settings.llm_model,
-                vision_model=settings.vision_model,
-                transcription_model=settings.transcription_model,
-                source="env",
-            )
-        )
-    if settings.llm_fallback_api_key:
-        targets.append(
-            LLMTarget(
-                provider=settings.llm_fallback_provider,
-                base_url=settings.llm_fallback_base_url,
-                api_key=settings.llm_fallback_api_key,
-                chat_model=settings.llm_fallback_model,
-                vision_model=settings.llm_fallback_vision_model,
-                transcription_model=settings.llm_fallback_transcription_model,
-                source="env_fallback",
-            )
-        )
-    return targets
 
 
 def _row_to_target(row: dict[str, Any]) -> LLMTarget:
@@ -129,8 +197,9 @@ async def _user_targets(user_id: UUID | str) -> list[LLMTarget]:
     targets: list[LLMTarget] = []
     for row in rows:
         try:
+            validate_base_url(row["base_url"])
             targets.append(_row_to_target(row))
-        except LLMError as exc:
+        except (LLMError, ValueError) as exc:
             logger.warning("Config LLM %s ignorada: %s", row["id"], exc)
     return targets
 
@@ -138,14 +207,15 @@ async def _user_targets(user_id: UUID | str) -> list[LLMTarget]:
 async def resolve_llm_chain(
     user_id: UUID | str | None, capability: str = "chat"
 ) -> list[LLMTarget]:
-    """Ordered targets (user configs → env primary → env fallback) supporting a capability."""
-    candidates: list[LLMTarget] = []
-    if user_id:
-        try:
-            candidates.extend(await _user_targets(user_id))
-        except Exception:
-            logger.exception("Falha ao carregar configs LLM do usuário")
-    candidates.extend(_env_targets())
+    """Ordered per-user targets supporting a capability (strict BYOK, no global fallback)."""
+    if not user_id:
+        return []
+
+    try:
+        candidates = await _user_targets(user_id)
+    except Exception:
+        logger.exception("Falha ao carregar configs LLM do usuário")
+        return []
 
     chain: list[LLMTarget] = []
     seen: set[tuple] = set()
@@ -158,6 +228,17 @@ async def resolve_llm_chain(
         seen.add(ident)
         chain.append(target)
     return chain
+
+
+async def get_user_llm_status(user_id: UUID | str) -> dict[str, Any]:
+    """Return configured capabilities summary for the authenticated user."""
+    targets = await _user_targets(user_id)
+    return {
+        "has_chat": any(bool(t.chat_model) for t in targets),
+        "has_vision": any(bool(t.vision_model) for t in targets),
+        "has_transcription": any(bool(t.transcription_model) for t in targets),
+        "active_count": len(targets),
+    }
 
 
 # --------------------------------------------------------------------------- CRUD
@@ -207,14 +288,19 @@ async def create_config(
 ) -> dict[str, Any]:
     if not api_key.strip():
         raise ValueError("api_key obrigatória")
+    clean_chat_model = chat_model.strip()
+    if not clean_chat_model:
+        raise ValueError("chat_model obrigatório")
+    clean_base_url = validate_base_url(base_url)
+
     params = {
         "user_id": str(user_id),
         "name": name.strip(),
         "provider": provider.strip().lower(),
-        "base_url": base_url.strip(),
+        "base_url": clean_base_url,
         "api_key_encrypted": encrypt_api_key(api_key.strip()),
         "api_key_last4": api_key.strip()[-4:],
-        "chat_model": chat_model.strip(),
+        "chat_model": clean_chat_model,
         "vision_model": (vision_model or "").strip() or None,
         "transcription_model": (transcription_model or "").strip() or None,
         "priority": priority,
@@ -246,9 +332,18 @@ async def update_config(
         },
     }
     new_key = changes.pop("api_key", None)
-    if new_key:
-        params["api_key_encrypted"] = encrypt_api_key(new_key.strip())
-        params["api_key_last4"] = new_key.strip()[-4:]
+    if isinstance(new_key, str) and new_key.strip():
+        cleaned_key = new_key.strip()
+        params["api_key_encrypted"] = encrypt_api_key(cleaned_key)
+        params["api_key_last4"] = cleaned_key[-4:]
+    if "base_url" in changes:
+        changes["base_url"] = validate_base_url(str(changes["base_url"] or ""))
+    if "chat_model" in changes:
+        clean_chat_model = str(changes["chat_model"] or "").strip()
+        if not clean_chat_model:
+            raise ValueError("chat_model obrigatório")
+        changes["chat_model"] = clean_chat_model
+
     for key, value in changes.items():
         if key in params and key not in ("id", "user_id"):
             params[key] = value.strip() if isinstance(value, str) else value

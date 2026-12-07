@@ -32,6 +32,7 @@ logger = logging.getLogger("emcache.api")
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    llm_registry.validate_encryption_key()
     await db.pool.open(wait=True)
     await db.init_pluggy_schema()
     yield
@@ -607,6 +608,13 @@ class LLMConfigUpdateRequest(BaseModel):
     is_active: bool | None = None
 
 
+@app.get("/api/llm/status")
+async def get_llm_status(
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
+) -> dict[str, Any]:
+    return await llm_registry.get_user_llm_status(_user_uuid(current_user))
+
+
 @app.get("/api/llm/configs")
 async def list_llm_configs(
     current_user: dict[str, Any] = Depends(auth_service.get_current_user),
@@ -641,6 +649,8 @@ async def update_llm_config(
         )
     except llm_registry.LLMError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not row:
         raise HTTPException(status_code=404, detail="Configuração não encontrada")
     return row
@@ -668,6 +678,10 @@ async def test_llm_config(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     if not target:
         raise HTTPException(status_code=404, detail="Configuração não encontrada")
+    try:
+        llm_registry.validate_base_url(target.base_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     recorder = MetricsRecorder(user_id=user_id, channel="config_test", persist_run=False)
     started = time.perf_counter()
@@ -679,7 +693,7 @@ async def test_llm_config(
         )
         ok, error = True, None
     except Exception as exc:
-        ok, error = False, str(exc)[:300]
+        ok, error = False, llm_registry.sanitize_error_text(str(exc), 300)
     await recorder.flush()
     return {
         "ok": ok,

@@ -11,12 +11,18 @@ from langchain_openai import ChatOpenAI
 
 from app.config import settings
 from app.llm_metrics import LLMMetricsCallbackHandler, MetricsRecorder, _error_info
-from app.llm_registry import LLMError, LLMTarget
+from app.llm_registry import (
+    LLMError,
+    LLMNotConfiguredError,
+    LLMTarget,
+    sanitize_error_text,
+)
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "LLMError",
+    "LLMNotConfiguredError",
     "LLMTarget",
     "build_chat_model",
     "transcribe_audio",
@@ -92,7 +98,7 @@ async def transcribe_audio(
 ) -> str:
     """Transcribe audio (OpenAI-compatible or ElevenLabs), trying each target in order."""
     if not chain:
-        raise LLMError("Nenhum provedor de transcrição configurado")
+        raise LLMNotConfiguredError("transcription")
 
     last_error: Exception | None = None
     for index, target in enumerate(chain):
@@ -107,12 +113,13 @@ async def transcribe_audio(
             "is_fallback": index > 0,
         }
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
                 resp = await _call_transcription(
                     client, target, model, audio, filename, mime_type, language
                 )
             if resp.status_code >= 400:
-                err = LLMError(f"Transcrição HTTP {resp.status_code}: {resp.text[:300]}")
+                safe_text = sanitize_error_text(resp.text, 300) or ""
+                err = LLMError(f"Transcrição HTTP {resp.status_code}: {safe_text}")
                 err.status_code = resp.status_code  # type: ignore[attr-defined]
                 raise err
             text = (resp.json().get("text") or "").strip()
@@ -156,7 +163,7 @@ async def describe_image(
 ) -> str:
     """Extract financial details from a receipt image, falling back across targets."""
     if not chain:
-        raise LLMError("Nenhum provedor de visão configurado")
+        raise LLMNotConfiguredError("vision")
 
     data_uri = f"data:{mime_type};base64,{base64.b64encode(image).decode('ascii')}"
     text = _VISION_PROMPT + (f"\nLegenda do usuário: {caption}" if caption else "")
