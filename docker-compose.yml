@@ -20,7 +20,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 512M
+          memory: 768M
 
   backend:
     build:
@@ -63,8 +63,40 @@ services:
       SMTP_FROM: ${SMTP_FROM:-}
       SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
       SMTP_USE_SSL: ${SMTP_USE_SSL:-false}
+      GUARDRAIL_ENABLED: ${GUARDRAIL_ENABLED:-true}
+      GUARDRAIL_SERVICE_URL: ${GUARDRAIL_SERVICE_URL:-http://guardrails:8001}
+      GUARDRAIL_TIMEOUT_SECONDS: ${GUARDRAIL_TIMEOUT_SECONDS:-0.5}
+      GUARDRAIL_MAX_MESSAGE_CHARS: ${GUARDRAIL_MAX_MESSAGE_CHARS:-2000}
+      GUARDRAIL_INJECTION_THRESHOLD: ${GUARDRAIL_INJECTION_THRESHOLD:-0.82}
+      GUARDRAIL_RATE_LIMIT_PER_MINUTE: ${GUARDRAIL_RATE_LIMIT_PER_MINUTE:-15}
+      GUARDRAIL_MAX_DAILY_RUNS_PER_USER: ${GUARDRAIL_MAX_DAILY_RUNS_PER_USER:-200}
+      GUARDRAIL_MAX_DAILY_COST_USD_PER_USER: ${GUARDRAIL_MAX_DAILY_COST_USD_PER_USER:-1.0}
+      GUARDRAIL_MAX_TRANSACTION_CENTS: ${GUARDRAIL_MAX_TRANSACTION_CENTS:-100000000}
+      GUARDRAIL_MAX_WRITES_PER_TURN: ${GUARDRAIL_MAX_WRITES_PER_TURN:-3}
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  guardrails:
+    build:
+      context: ./guardrails
+      dockerfile: Dockerfile
+    container_name: emcache_guardrails
+    restart: unless-stopped
+    environment:
+      GUARDRAIL_MODEL_NAME: ${GUARDRAIL_MODEL_NAME:-intfloat/multilingual-e5-small}
+      GUARDRAIL_THRESHOLD: ${GUARDRAIL_INJECTION_THRESHOLD:-0.82}
+      GUARDRAIL_MARGIN: ${GUARDRAIL_MARGIN:-0.03}
+      GUARDRAIL_ONNX_THREADS: ${GUARDRAIL_ONNX_THREADS:-2}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     deploy:
       resources:
         limits:

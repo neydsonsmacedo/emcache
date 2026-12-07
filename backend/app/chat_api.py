@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 
-from app import agent_service, auth_service, db, llm_registry, telegram_service
+from app import agent_service, auth_service, db, guardrails, llm_registry, telegram_service
 from app.config import settings
 
 logger = logging.getLogger("emcache.chat")
@@ -45,6 +45,10 @@ async def chat(
     media = await _read_media(file) if file is not None and file.filename else None
     if not (message and message.strip()) and media is None:
         raise HTTPException(status_code=400, detail="Informe message ou file")
+
+    length_decision = guardrails.check_message_length(message)
+    if not length_decision.allowed:
+        raise HTTPException(status_code=400, detail=length_decision.reply)
 
     try:
         response = await agent_service.handle_message(

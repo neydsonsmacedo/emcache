@@ -8,6 +8,7 @@ from uuid import UUID
 from langchain_core.tools import StructuredTool
 
 from app import db, financial_service as fs
+from app.config import settings
 
 PERIOD_PROPS = {
     "period": {"type": "string", "enum": ["day", "week", "month"]},
@@ -18,7 +19,20 @@ PERIOD_PROPS = {
 _TX_PROPS = {
     "data": {"type": "string", "description": "YYYY-MM-DD"},
     "valor": {"type": "number", "description": "Valor em reais, ex.: 150.00"},
-    "categoria": {"type": "string"},
+    "categoria": {
+        "type": "string",
+        "enum": [
+            "Alimentação",
+            "Transporte",
+            "Moradia",
+            "Lazer",
+            "Saúde",
+            "Educação",
+            "Compras",
+            "Serviços",
+            "Outros",
+        ],
+    },
     "tipo_transacao": {
         "type": "string",
         "enum": ["Crédito", "Débito", "Dinheiro", "Pix", "Transferência"],
@@ -74,6 +88,7 @@ class ToolContext:
     input_type: str = "text"
     raw_input: str | None = None
     pending_transaction_id: str | None = None
+    write_calls_count: int = 0
     # Filled by tools so the orchestrator can update session state / metadata.
     touched_transactions: list[dict[str, Any]] = field(default_factory=list)
 
@@ -129,6 +144,9 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dic
             rows = await fs.list_pending_manual_transactions(uid, limit=20)
             return {"rows": [_tx_summary(r) for r in rows]}
         if name == "register_transaction":
+            if ctx.write_calls_count >= settings.guardrail_max_writes_per_turn:
+                return {"error": "Limite de operações de registro por mensagem atingido."}
+            ctx.write_calls_count += 1
             kw = _tx_kwargs(args)
             kw.setdefault("entry_type", "DEBIT")
             row = await fs.create_manual_transaction(
@@ -141,9 +159,12 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dic
             ctx.pending_transaction_id = str(row["id"])
             return _tx_summary(row)
         if name == "update_pending_transaction":
+            if ctx.write_calls_count >= settings.guardrail_max_writes_per_turn:
+                return {"error": "Limite de operações de registro por mensagem atingido."}
             tx_id = args.get("transaction_id") or ctx.pending_transaction_id
             if not tx_id:
                 return {"error": "Nenhuma transação pendente para atualizar."}
+            ctx.write_calls_count += 1
             row = await fs.update_manual_transaction(tx_id, user_id=uid, **_tx_kwargs(args))
             if row is None:
                 return {"error": "Transação não encontrada."}
