@@ -14,6 +14,7 @@ from app import (
     auth_service,
     db,
     financial_service,
+    guardrails,
     llm_client,
     llm_registry,
     metrics_service,
@@ -36,6 +37,7 @@ async def lifespan(_: FastAPI):
     await db.pool.open(wait=True)
     await db.init_pluggy_schema()
     yield
+    await guardrails.close_client()
     await pluggy_client.close()
     await db.pool.close()
 

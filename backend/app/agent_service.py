@@ -15,7 +15,7 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import ModelFallbackMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
-from app import db, financial_service as fs, llm_client, llm_registry
+from app import db, financial_service as fs, guardrails, llm_client, llm_registry
 from app.config import local_today
 from app.llm_metrics import LLMMetricsCallbackHandler, MetricsRecorder
 from app.agent_prompt import build_system_prompt
@@ -78,7 +78,8 @@ async def _normalize_input(
             filename=media.filename or "audio.ogg",
             mime_type=media.mime_type,
         )
-        return transcript, "audio", transcript
+        wrapped = guardrails.wrap_untrusted_media(transcript) if transcript else ""
+        return wrapped, "audio", transcript
     if media.kind == "image":
         chain = await llm_registry.resolve_llm_chain(user_id, "vision")
         if not chain:
@@ -90,7 +91,8 @@ async def _normalize_input(
             mime_type=media.mime_type,
             caption=text or None,
         )
-        combined = f"[Imagem de comprovante enviada]\n{description}"
+        wrapped = guardrails.wrap_untrusted_media(description)
+        combined = f"[Imagem de comprovante enviada]\n{wrapped}"
         if text:
             combined += f"\nMensagem do usuário: {text}"
         return combined, "image", description
@@ -178,6 +180,26 @@ async def handle_message(
     return response
 
 
+def _block_response(
+    *,
+    recorder: MetricsRecorder,
+    decision: guardrails.GuardrailDecision,
+    session_id: UUID | str,
+    input_type: str = "text",
+    transcript: str | None = None,
+) -> AgentResponse:
+    recorder.status = "blocked_guardrail"
+    recorder.error_type = decision.error_type or "GuardrailViolation:unknown"
+    score_info = f" (score={decision.score})" if decision.score is not None else ""
+    recorder.error_message = f"Blocked by {decision.rule or decision.category}{score_info}"
+    return AgentResponse(
+        reply=decision.reply or guardrails.REFUSAL_INJECTION,
+        session_id=str(session_id),
+        input_type=input_type,
+        transcript=transcript,
+    )
+
+
 async def _handle(
     *,
     recorder: MetricsRecorder,
@@ -194,9 +216,26 @@ async def _handle(
     session_id = session["id"]
     recorder.session_id = str(session_id)
 
+    rate_decision = guardrails.check_rate_limit(user_id)
+    if not rate_decision.allowed:
+        return _block_response(recorder=recorder, decision=rate_decision, session_id=session_id)
+
+    length_decision = guardrails.check_message_length(message)
+    if not length_decision.allowed:
+        return _block_response(recorder=recorder, decision=length_decision, session_id=session_id)
+
+    quota_decision = await guardrails.check_daily_quota(user_id)
+    if not quota_decision.allowed:
+        return _block_response(recorder=recorder, decision=quota_decision, session_id=session_id)
+
     chat_chain = await llm_registry.resolve_llm_chain(user_id, "chat")
     if not chat_chain:
         raise llm_registry.LLMNotConfiguredError("chat")
+
+    if media is None and message and message.strip():
+        pre_decision = await guardrails.check_input(message.strip(), channel=channel)
+        if not pre_decision.allowed:
+            return _block_response(recorder=recorder, decision=pre_decision, session_id=session_id)
 
     try:
         text, input_type, transcript = await _normalize_input(
@@ -218,12 +257,32 @@ async def _handle(
             reply="Não recebi nenhum conteúdo. Pode repetir?", session_id=str(session_id)
         )
 
+    scan_text = (
+        "\n".join(part for part in (transcript, (message or "").strip()) if part)
+        if media is not None
+        else text
+    )
+    if media is not None:
+        media_decision = await guardrails.check_input(scan_text, channel=channel)
+        if not media_decision.allowed:
+            return _block_response(
+                recorder=recorder,
+                decision=media_decision,
+                session_id=session_id,
+                input_type=input_type,
+                transcript=transcript,
+            )
+
     pending = await _load_pending(session, user_id)
     history = await db.list_chat_messages(session_id, limit=HISTORY_LIMIT)
     institutions = await db.list_institutions()
 
+    canary_token = guardrails.generate_canary_token()
     system = build_system_prompt(
-        today=today or local_today(), institutions=institutions, pending=pending
+        today=today or local_today(),
+        institutions=institutions,
+        pending=pending,
+        canary_token=canary_token,
     )
     messages: list[BaseMessage] = [*_history_messages(history), HumanMessage(content=text)]
 
@@ -296,6 +355,23 @@ async def _handle(
         reply = FALLBACK_REPLY
         used_fallback = True
         recorder.status = "fallback_reply"
+    else:
+        reply, leak_rule = guardrails.sanitize_output(reply, canary_token=canary_token)
+        if leak_rule:
+            recorder.status = "blocked_guardrail"
+            recorder.error_type = f"GuardrailViolation:{leak_rule}"
+            recorder.error_message = f"Output blocked by {leak_rule}"
+        else:
+            reply, grounded = guardrails.verify_numeric_grounding(
+                reply,
+                actions=actions,
+                has_pending=pending is not None,
+                user_input=scan_text,
+            )
+            if not grounded:
+                recorder.status = "blocked_guardrail"
+                recorder.error_type = "GuardrailViolation:numeric_grounding"
+                recorder.error_message = "Ungrounded monetary value in output"
 
     tx = await _sync_session_pending(session_id, ctx, pending_id)
     if tx:

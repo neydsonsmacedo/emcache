@@ -4,7 +4,7 @@ from typing import Any
 from uuid import UUID
 
 from app import db
-from app.config import local_today
+from app.config import local_today, settings
 from app.institution_resolver import resolve_by_alias
 from app.sql_loader import load_sql
 
@@ -37,6 +37,29 @@ _PAYMENT_TYPE_MAP = {
 }
 
 
+VALID_CATEGORIES = (
+    "Alimentação",
+    "Transporte",
+    "Moradia",
+    "Lazer",
+    "Saúde",
+    "Educação",
+    "Compras",
+    "Serviços",
+    "Outros",
+)
+VALID_PAYMENT_TYPES = (
+    "Crédito",
+    "Débito",
+    "Dinheiro",
+    "Pix",
+    "Transferência",
+)
+MAX_RESUMO_CHARS = 160
+MAX_PAST_DAYS = 5 * 365 + 2
+MAX_FUTURE_DAYS = 365
+
+
 def _strip_accents(value: str) -> str:
     normalized = unicodedata.normalize("NFKD", value)
     return "".join(ch for ch in normalized if not unicodedata.combining(ch))
@@ -49,7 +72,10 @@ def normalize_category(value: str | None) -> str | None:
     if not cleaned:
         return None
     key = _strip_accents(cleaned).lower()
-    return _CATEGORY_MAP.get(key, cleaned)
+    if key not in _CATEGORY_MAP:
+        allowed = ", ".join(VALID_CATEGORIES)
+        raise ValueError(f"Categoria inválida: '{cleaned}'. Use uma de: {allowed}.")
+    return _CATEGORY_MAP[key]
 
 
 def normalize_payment_type(value: str | None) -> str | None:
@@ -59,7 +85,54 @@ def normalize_payment_type(value: str | None) -> str | None:
     if not cleaned:
         return None
     key = _strip_accents(cleaned).lower()
-    return _PAYMENT_TYPE_MAP.get(key, cleaned)
+    if key not in _PAYMENT_TYPE_MAP:
+        allowed = ", ".join(VALID_PAYMENT_TYPES)
+        raise ValueError(f"Tipo de transação inválido: '{cleaned}'. Use um de: {allowed}.")
+    return _PAYMENT_TYPE_MAP[key]
+
+
+def validate_valor_cents(valor_cents: int | None) -> int | None:
+    if valor_cents is None:
+        return None
+    if valor_cents <= 0:
+        raise ValueError("valor_cents deve ser maior que zero.")
+    max_cents = settings.guardrail_max_transaction_cents
+    if max_cents > 0 and valor_cents > max_cents:
+        max_reais = max_cents / 100
+        raise ValueError(
+            f"valor_cents excede o limite máximo permitido (R$ {max_reais:,.2f})."
+        )
+    return valor_cents
+
+
+def validate_transaction_date(
+    value: date | None,
+    *,
+    reference_date: date | None = None,
+) -> date | None:
+    if value is None:
+        return None
+    today = reference_date or local_today()
+    min_date = today - timedelta(days=MAX_PAST_DAYS)
+    max_date = today + timedelta(days=MAX_FUTURE_DAYS)
+    if value < min_date or value > max_date:
+        raise ValueError(
+            f"Data fora da janela permitida ({min_date.isoformat()} a {max_date.isoformat()})."
+        )
+    return value
+
+
+def sanitize_resumo_item(value: str | None) -> str:
+    if not value:
+        return "nao_definido"
+    cleaned = "".join(
+        ch if not unicodedata.category(ch).startswith("C") else " "
+        for ch in value
+    )
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return "nao_definido"
+    return cleaned[:MAX_RESUMO_CHARS]
 
 
 def parse_date_value(value: date | str | None) -> date | None:
@@ -392,15 +465,14 @@ async def create_manual_transaction(
     """Validate, compute completeness, and insert a manual transaction."""
     if entry_type not in VALID_ENTRY_TYPES:
         raise ValueError(f"Tipo inválido: {entry_type}")
-    if valor_cents is not None and valor_cents < 0:
-        raise ValueError("valor_cents não pode ser negativo")
+    validate_valor_cents(valor_cents)
     if canal_entrada not in VALID_INPUT_CHANNELS:
         raise ValueError(f"canal_entrada inválido: {canal_entrada}")
 
-    parsed_date = parse_date_value(data)
+    parsed_date = validate_transaction_date(parse_date_value(data))
     norm_category = normalize_category(categoria)
     norm_payment = normalize_payment_type(tipo_transacao)
-    cleaned_resumo = (resumo_item or "").strip() or "nao_definido"
+    cleaned_resumo = sanitize_resumo_item(resumo_item)
 
     async with db.pool.connection() as conn:
         resolved_inst_id, resolved_origem = await _resolve_institution(
@@ -515,10 +587,8 @@ async def update_manual_transaction(
     if not existing:
         return None
 
-    new_data = existing["data"] if data is _UNSET else parse_date_value(data)
-    new_valor = existing["valor"] if valor_cents is _UNSET else valor_cents
-    if new_valor is not None and new_valor < 0:
-        raise ValueError("valor_cents não pode ser negativo")
+    new_data = existing["data"] if data is _UNSET else validate_transaction_date(parse_date_value(data))
+    new_valor = existing["valor"] if valor_cents is _UNSET else validate_valor_cents(valor_cents)
 
     new_type = existing["type"] if entry_type is _UNSET else entry_type
     if new_type not in VALID_ENTRY_TYPES:
@@ -546,7 +616,7 @@ async def update_manual_transaction(
     new_resumo = (
         existing["resumo_item"]
         if resumo_item is _UNSET
-        else ((resumo_item or "").strip() or "nao_definido")
+        else sanitize_resumo_item(resumo_item)
     )
 
     async with db.pool.connection() as conn:

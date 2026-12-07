@@ -53,6 +53,17 @@ class Settings(BaseSettings):
 
     app_timezone: str = "America/Sao_Paulo"
 
+    guardrail_enabled: bool = True
+    guardrail_service_url: str = "http://guardrails:8001"
+    guardrail_timeout_seconds: float = 0.5
+    guardrail_max_message_chars: int = 2000
+    guardrail_injection_threshold: float = 0.82
+    guardrail_rate_limit_per_minute: int = 15
+    guardrail_max_daily_runs_per_user: int = 200
+    guardrail_max_daily_cost_usd_per_user: float = 1.0
+    guardrail_max_transaction_cents: int = 100_000_000
+    guardrail_max_writes_per_turn: int = 3
+
     @property
     def cors_origins(self) -> list[str]:
         return [o.strip() for o in self.cors_allowed_origins.split(",") if o.strip()]
