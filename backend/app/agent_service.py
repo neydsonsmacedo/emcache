@@ -111,10 +111,17 @@ async def _load_pending(session: dict[str, Any], user_id: UUID | str) -> dict[st
 def _history_messages(rows: list[dict[str, Any]]) -> list[BaseMessage]:
     out: list[BaseMessage] = []
     for r in rows:
-        if r["role"] == "user":
-            out.append(HumanMessage(content=r["content"]))
-        elif r["role"] == "assistant":
-            out.append(AIMessage(content=r["content"]))
+        role = r["role"]
+        content = r.get("content") or ""
+        meta = r.get("metadata") or {}
+        if role == "assistant":
+            if meta.get("is_fallback") or content.strip() == FALLBACK_REPLY:
+                if out and isinstance(out[-1], HumanMessage):
+                    out.pop()
+                continue
+            out.append(AIMessage(content=content))
+        elif role == "user":
+            out.append(HumanMessage(content=content))
     return out
 
 
@@ -238,7 +245,10 @@ async def _handle(
         pending_transaction_id=pending_id,
     )
     actions: list[dict[str, Any]] = []
+    new_messages: list[BaseMessage] = []
     reply = ""
+    had_exception = False
+    used_fallback = False
 
     try:
         models = [llm_client.build_chat_model(t, "chat", index=i) for i, t in enumerate(chat_chain)]
@@ -268,10 +278,23 @@ async def _handle(
     except Exception as exc:
         logger.exception("Erro na execução do agente")
         recorder.set_error(exc)
+        had_exception = True
         reply = ""
 
     if not reply:
+        if not had_exception:
+            last_msg = new_messages[-1] if new_messages else None
+            last_meta = getattr(last_msg, "response_metadata", None) if last_msg else None
+            last_tools = getattr(last_msg, "tool_calls", None) if last_msg else None
+            logger.warning(
+                "Agente retornou resposta vazia sem exceção (new_messages=%d, last_type=%s, finish_reason=%s, tool_calls=%d)",
+                len(new_messages),
+                type(last_msg).__name__ if last_msg else None,
+                last_meta.get("finish_reason") if isinstance(last_meta, dict) else None,
+                len(last_tools) if isinstance(last_tools, list) else 0,
+            )
         reply = FALLBACK_REPLY
+        used_fallback = True
         recorder.status = "fallback_reply"
 
     tx = await _sync_session_pending(session_id, ctx, pending_id)
@@ -292,7 +315,11 @@ async def _handle(
         role="assistant",
         content=reply,
         channel=channel,
-        metadata={"actions": actions, "transaction": tx_meta},
+        metadata={
+            "actions": actions,
+            "transaction": tx_meta,
+            **({"is_fallback": True} if used_fallback else {}),
+        },
     )
 
     return AgentResponse(
