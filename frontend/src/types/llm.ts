@@ -39,6 +39,13 @@ export interface LLMConfigUpdatePayload {
   is_active?: boolean;
 }
 
+export interface LLMStatus {
+  has_chat: boolean;
+  has_vision: boolean;
+  has_transcription: boolean;
+  active_count: number;
+}
+
 export interface LLMTestResult {
   ok: boolean;
   latency_ms: number;

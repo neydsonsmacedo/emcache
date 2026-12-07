@@ -291,7 +291,7 @@ WHERE mt.status = 'completo'
 
 CREATE TABLE IF NOT EXISTS llm_provider_configs (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     name VARCHAR(80) NOT NULL,
     provider VARCHAR(30) NOT NULL,
     base_url TEXT NOT NULL,
@@ -305,6 +305,9 @@ CREATE TABLE IF NOT EXISTS llm_provider_configs (
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+DELETE FROM llm_provider_configs WHERE user_id IS NULL;
+ALTER TABLE llm_provider_configs ALTER COLUMN user_id SET NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_llm_configs_user_priority
     ON llm_provider_configs (user_id, priority);

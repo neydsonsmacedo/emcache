@@ -10,6 +10,7 @@ from langchain_core.callbacks import AsyncCallbackHandler
 from psycopg.types.json import Jsonb
 
 from app import db
+from app.llm_registry import sanitize_error_text
 from app.sql_loader import load_sql
 
 logger = logging.getLogger(__name__)
@@ -28,7 +29,7 @@ def _truncate(text: str | None) -> str | None:
 def _error_info(exc: BaseException) -> dict[str, Any]:
     return {
         "error_type": type(exc).__name__,
-        "error_message": _truncate(str(exc)),
+        "error_message": sanitize_error_text(str(exc), ERROR_MESSAGE_MAX),
         "http_status": getattr(exc, "status_code", None),
     }
 

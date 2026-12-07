@@ -8,6 +8,7 @@ import type {
   LLMMetricsGranularity,
   LLMMetricsSummary,
   LLMMetricsToolUsage,
+  LLMStatus,
   LLMTestResult,
 } from '../types/llm';
 
@@ -24,6 +25,10 @@ function buildMetricsQuery(filters: LLMMetricsFilterParams): string {
   if (filters.granularity) params.set('granularity', filters.granularity);
   const qs = params.toString();
   return qs ? `?${qs}` : '';
+}
+
+export async function fetchLLMStatus(): Promise<LLMStatus> {
+  return apiClient.get<LLMStatus>('/api/llm/status');
 }
 
 export async function fetchLLMConfigs(): Promise<LLMConfig[]> {

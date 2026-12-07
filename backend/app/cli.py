@@ -135,7 +135,7 @@ async def _chat(args: argparse.Namespace) -> int:
     import mimetypes
     from pathlib import Path
 
-    from app import agent_service
+    from app import agent_service, llm_registry
 
     user = (
         await db.get_user(args.user_id)
@@ -150,9 +150,16 @@ async def _chat(args: argparse.Namespace) -> int:
     print(f"user_id: {user['id']}", file=sys.stderr)
 
     async def send(text: str | None, media: Any = None) -> None:
-        resp = await agent_service.handle_message(
-            user_id=user["id"], channel="cli", message=text, media=media
-        )
+        try:
+            resp = await agent_service.handle_message(
+                user_id=user["id"], channel="cli", message=text, media=media
+            )
+        except llm_registry.LLMNotConfiguredError as exc:
+            print(
+                f"Erro: {exc} Cadastre um provedor LLM em Configurações para o usuário {user['id']} ou informe --user-id.",
+                file=sys.stderr,
+            )
+            return
         if resp.transcript:
             print(f"[transcrição] {resp.transcript}")
         print(f"Otto: {resp.reply}")

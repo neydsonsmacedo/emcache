@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 
-from app import agent_service, auth_service, db, telegram_service
+from app import agent_service, auth_service, db, llm_registry, telegram_service
 from app.config import settings
 
 logger = logging.getLogger("emcache.chat")
@@ -46,13 +46,16 @@ async def chat(
     if not (message and message.strip()) and media is None:
         raise HTTPException(status_code=400, detail="Informe message ou file")
 
-    response = await agent_service.handle_message(
-        user_id=user_id,
-        channel="web",
-        message=message,
-        media=media,
-        external_session_id=session_id,
-    )
+    try:
+        response = await agent_service.handle_message(
+            user_id=user_id,
+            channel="web",
+            message=message,
+            media=media,
+            external_session_id=session_id,
+        )
+    except llm_registry.LLMNotConfiguredError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return response.to_dict()
 
 
