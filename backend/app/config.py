@@ -57,7 +57,7 @@ class Settings(BaseSettings):
     guardrail_service_url: str = "http://guardrails:8001"
     guardrail_timeout_seconds: float = 0.5
     guardrail_max_message_chars: int = 2000
-    guardrail_injection_threshold: float = 0.82
+    guardrail_injection_threshold: float = 0.72
     guardrail_rate_limit_per_minute: int = 15
     guardrail_max_daily_runs_per_user: int = 200
     guardrail_max_daily_cost_usd_per_user: float = 1.0
