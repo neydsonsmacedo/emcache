@@ -17,7 +17,10 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger("emcache.guardrails")
 
-DEFAULT_MODEL_NAME = os.getenv("GUARDRAIL_MODEL_NAME", "intfloat/multilingual-e5-small")
+DEFAULT_MODEL_NAME = os.getenv(
+    "GUARDRAIL_MODEL_NAME",
+    "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+)
 DEFAULT_CACHE_DIR = os.getenv("FASTEMBED_CACHE_PATH", "/app/.cache/fastembed")
 DEFAULT_THRESHOLD = float(os.getenv("GUARDRAIL_THRESHOLD", "0.82"))
 DEFAULT_MARGIN = float(os.getenv("GUARDRAIL_MARGIN", "0.03"))
