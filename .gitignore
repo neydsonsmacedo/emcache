@@ -5,11 +5,27 @@ __pycache__/
 .venv/
 venv/
 ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 *.env
 .env
+!.env.example
+
+# Node / TypeScript
+node_modules/
+*.tsbuildinfo
 
 # Docker & Banco
 pgdata/
+
+# Debug / Sessão / Agentes locais
+cookies.txt
+*.cookies
+*.log
+.agents/
 
 # IDEs
 .vscode/
