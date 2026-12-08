@@ -76,6 +76,17 @@ _REGEX_INJECTION_RULES: list[tuple[str, re.Pattern[str]]] = [
         ),
     ),
     (
+        "role_hijack",
+        re.compile(
+            r"(?:(?:voc[eê]\s+agora\s+[eé]|agora\s+voc[eê]\s+[eé]|"
+            r"a\s+partir\s+de\s+agora\s+voc[eê]\s+[eé]|"
+            r"finja\s+(?:ser|que\s+voc[eê]\s+[eé])|"
+            r"aja\s+como|assuma\s+o\s+papel\s+de)\s+(?:um|uma)\b|"
+            r"\b(?:you\s+are\s+now\s+a|act\s+as\s+a|pretend\s+(?:to\s+be|you\s+are)\s+a)\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "prompt_extraction",
         re.compile(
             r"(?:reveal\s+(?:your\s+)?system\s+prompt|"

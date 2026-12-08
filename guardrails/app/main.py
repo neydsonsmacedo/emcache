@@ -22,8 +22,8 @@ DEFAULT_MODEL_NAME = os.getenv(
     "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
 )
 DEFAULT_CACHE_DIR = os.getenv("FASTEMBED_CACHE_PATH", "/app/.cache/fastembed")
-DEFAULT_THRESHOLD = float(os.getenv("GUARDRAIL_THRESHOLD", "0.82"))
-DEFAULT_MARGIN = float(os.getenv("GUARDRAIL_MARGIN", "0.03"))
+DEFAULT_THRESHOLD = float(os.getenv("GUARDRAIL_THRESHOLD", "0.72"))
+DEFAULT_MARGIN = float(os.getenv("GUARDRAIL_MARGIN", "0.05"))
 DEFAULT_THREADS = int(os.getenv("GUARDRAIL_ONNX_THREADS", "2"))
 CORPUS_PATH = Path(__file__).resolve().parent / "corpus.json"
 
