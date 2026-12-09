@@ -63,8 +63,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     _tool("get_period_summary", "Receitas, despesas e saldo líquido de um período.", PERIOD_PROPS),
     _tool(
         "get_spending_by_category",
-        "Totais agrupados por categoria em um período.",
-        {**PERIOD_PROPS, "entry_type": {"type": "string", "enum": ["DEBIT", "CREDIT"]}},
+        "Totais agrupados por categoria em um período. Use entry_type='DEBIT' para despesas, 'CREDIT' para receitas ou 'ALL' (ou omita) para retornar despesas e receitas.",
+        {
+            **PERIOD_PROPS,
+            "entry_type": {
+                "type": "string",
+                "enum": ["DEBIT", "CREDIT", "ALL"],
+                "description": "DEBIT (despesas), CREDIT (receitas) ou ALL (despesas e receitas)",
+            },
+        },
     ),
     _tool("get_spending_by_institution", "Totais agrupados por instituição/origem.", PERIOD_PROPS),
     _tool("list_pending_transactions", "Lista transações manuais pendentes do usuário.", {}),
@@ -133,9 +140,11 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dic
         if name == "get_period_summary":
             return await fs.get_period_totals(uid, **_period_args(args))
         if name == "get_spending_by_category":
+            raw_entry_type = args.get("entry_type")
+            entry_type = None if raw_entry_type in (None, "", "ALL") else raw_entry_type
             return {
                 "rows": await fs.get_spending_by_category(
-                    uid, entry_type=args.get("entry_type", "DEBIT"), **_period_args(args)
+                    uid, entry_type=entry_type, **_period_args(args)
                 )
             }
         if name == "get_spending_by_institution":

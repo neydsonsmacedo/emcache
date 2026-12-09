@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 RECURSION_LIMIT = 12  # ~5 tool rounds
 HISTORY_LIMIT = 20
 FALLBACK_REPLY = "Desculpe, tive um problema ao processar sua mensagem. Pode tentar novamente?"
+_GUARDRAIL_REFUSALS = {
+    guardrails.REFUSAL_OUTPUT_LEAK,
+    guardrails.REFUSAL_UNGROUNDED_NUMBERS,
+}
 
 
 @dataclass
@@ -117,7 +121,12 @@ def _history_messages(rows: list[dict[str, Any]]) -> list[BaseMessage]:
         content = r.get("content") or ""
         meta = r.get("metadata") or {}
         if role == "assistant":
-            if meta.get("is_fallback") or content.strip() == FALLBACK_REPLY:
+            if (
+                meta.get("is_fallback")
+                or meta.get("is_guardrail_block")
+                or content.strip() == FALLBACK_REPLY
+                or content.strip() in _GUARDRAIL_REFUSALS
+            ):
                 if out and isinstance(out[-1], HumanMessage):
                     out.pop()
                 continue
@@ -284,7 +293,8 @@ async def _handle(
         pending=pending,
         canary_token=canary_token,
     )
-    messages: list[BaseMessage] = [*_history_messages(history), HumanMessage(content=text)]
+    history_messages = _history_messages(history)
+    messages: list[BaseMessage] = [*history_messages, HumanMessage(content=text)]
 
     await db.append_chat_message(
         session_id=session_id,
@@ -308,6 +318,7 @@ async def _handle(
     reply = ""
     had_exception = False
     used_fallback = False
+    used_guardrail_block = False
 
     try:
         models = [llm_client.build_chat_model(t, "chat", index=i) for i, t in enumerate(chat_chain)]
@@ -358,6 +369,7 @@ async def _handle(
     else:
         reply, leak_rule = guardrails.sanitize_output(reply, canary_token=canary_token)
         if leak_rule:
+            used_guardrail_block = True
             recorder.status = "blocked_guardrail"
             recorder.error_type = f"GuardrailViolation:{leak_rule}"
             recorder.error_message = f"Output blocked by {leak_rule}"
@@ -367,8 +379,15 @@ async def _handle(
                 actions=actions,
                 has_pending=pending is not None,
                 user_input=scan_text,
+                history_user_texts=[
+                    _text_of(m) for m in history_messages if isinstance(m, HumanMessage)
+                ],
+                history_assistant_texts=[
+                    _text_of(m) for m in history_messages if isinstance(m, AIMessage)
+                ],
             )
             if not grounded:
+                used_guardrail_block = True
                 recorder.status = "blocked_guardrail"
                 recorder.error_type = "GuardrailViolation:numeric_grounding"
                 recorder.error_message = "Ungrounded monetary value in output"
@@ -395,6 +414,7 @@ async def _handle(
             "actions": actions,
             "transaction": tx_meta,
             **({"is_fallback": True} if used_fallback else {}),
+            **({"is_guardrail_block": True} if used_guardrail_block else {}),
         },
     )
 

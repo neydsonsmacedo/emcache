@@ -312,6 +312,106 @@ class TestBackendGuardrails(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(ok3)
 
+    def test_numeric_grounding_with_history(self) -> None:
+        # Follow-up referencing monetary values from previous assistant turn -> allowed
+        reply, ok = self.guardrails.verify_numeric_grounding(
+            "Quer detalhar as despesas (R$ 16.436,63) ou as receitas (R$ 19.535,93)?",
+            actions=[],
+            has_pending=False,
+            user_input="Detalhe por categoria",
+            history_assistant_texts=[
+                "No mês anterior (novembro/2026): Receitas: R$ 19.535,93, Despesas: R$ 16.436,63, Saldo líquido: R$ 3.099,30. Foram 126 transações no período."
+            ],
+        )
+        self.assertTrue(ok)
+        self.assertIn("16.436,63", reply)
+
+        # Follow-up referencing number from previous user turn -> allowed
+        reply2, ok2 = self.guardrails.verify_numeric_grounding(
+            "Certo, sobre o gasto de R$ 85,00, qual foi a forma de pagamento?",
+            actions=[],
+            has_pending=False,
+            user_input="No mercado",
+            history_user_texts=["Gastei 85 reais ontem"],
+        )
+        self.assertTrue(ok2)
+
+        # Hallucinated monetary value still blocked even with history
+        reply3, ok3 = self.guardrails.verify_numeric_grounding(
+            "O total foi de R$ 4.000,00.",
+            actions=[],
+            has_pending=False,
+            user_input="Detalhe por categoria",
+            history_assistant_texts=["No mês anterior: Receitas: R$ 19.535,93. Foram 126 transações."],
+        )
+        self.assertFalse(ok3)
+        self.assertEqual(reply3, self.guardrails.REFUSAL_UNGROUNDED_NUMBERS)
+
+        # Non-monetary count/year in assistant history (126 transações) must NOT ground R$ 126,00
+        reply4, ok4 = self.guardrails.verify_numeric_grounding(
+            "O valor foi R$ 126,00.",
+            actions=[],
+            has_pending=False,
+            user_input="Detalhe por categoria",
+            history_assistant_texts=["No mês anterior: Receitas: R$ 19.535,93. Foram 126 transações."],
+        )
+        self.assertFalse(ok4)
+        self.assertEqual(reply4, self.guardrails.REFUSAL_UNGROUNDED_NUMBERS)
+
+    async def test_get_spending_by_category_all_and_omitted_entry_type(self) -> None:
+        ctx = self.agent_tools.ToolContext(user_id=uuid4(), channel="web")
+        mock_fn = AsyncMock(return_value=[{"category": "Alimentação", "type": "DEBIT", "total_cents": 1000, "transaction_count": 1}])
+        with patch.object(self.agent_tools.fs, "get_spending_by_category", new=mock_fn):
+            await self.agent_tools.execute_tool(
+                "get_spending_by_category",
+                {"date_from": "2026-11-01", "date_to": "2026-11-30", "entry_type": "ALL"},
+                ctx,
+            )
+            self.assertIsNone(mock_fn.call_args.kwargs["entry_type"])
+
+            await self.agent_tools.execute_tool(
+                "get_spending_by_category",
+                {"date_from": "2026-11-01", "date_to": "2026-11-30"},
+                ctx,
+            )
+            self.assertIsNone(mock_fn.call_args.kwargs["entry_type"])
+
+            await self.agent_tools.execute_tool(
+                "get_spending_by_category",
+                {"date_from": "2026-11-01", "date_to": "2026-11-30", "entry_type": "DEBIT"},
+                ctx,
+            )
+            self.assertEqual(mock_fn.call_args.kwargs["entry_type"], "DEBIT")
+
+            await self.agent_tools.execute_tool(
+                "get_spending_by_category",
+                {"date_from": "2026-11-01", "date_to": "2026-11-30", "entry_type": "CREDIT"},
+                ctx,
+            )
+            self.assertEqual(mock_fn.call_args.kwargs["entry_type"], "CREDIT")
+
+    def test_history_messages_strips_guardrail_blocked_turns(self) -> None:
+        rows = [
+            {"role": "user", "content": "quero saber o valor consolidado do mês anterior", "metadata": {}},
+            {"role": "assistant", "content": "Receitas: R$ 19.535,93", "metadata": {}},
+            {"role": "user", "content": "Detalhe por categoria", "metadata": {}},
+            {
+                "role": "assistant",
+                "content": self.guardrails.REFUSAL_UNGROUNDED_NUMBERS,
+                "metadata": {"is_guardrail_block": True},
+            },
+            {"role": "user", "content": "Detalhe de novo", "metadata": {}},
+            {
+                "role": "assistant",
+                "content": self.guardrails.REFUSAL_UNGROUNDED_NUMBERS,
+                "metadata": {},
+            },
+        ]
+        msgs = self.agent_service._history_messages(rows)
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[0].content, "quero saber o valor consolidado do mês anterior")
+        self.assertEqual(msgs[1].content, "Receitas: R$ 19.535,93")
+
     # ── Phase 5: Rate Limit, Daily Quota & Observability ─────────────────
 
     def test_rate_limiter_sliding_window(self) -> None:

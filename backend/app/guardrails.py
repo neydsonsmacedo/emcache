@@ -14,6 +14,7 @@ import re
 import secrets
 import time
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -419,8 +420,10 @@ def verify_numeric_grounding(
     actions: list[dict[str, Any]],
     has_pending: bool,
     user_input: str,
+    history_user_texts: Iterable[str] | None = None,
+    history_assistant_texts: Iterable[str] | None = None,
 ) -> tuple[str, bool]:
-    """Ensure monetary values (R$ ...) in the reply are grounded in tools, pending tx, or user input.
+    """Ensure monetary values (R$ ...) in the reply are grounded in tools, pending tx, or context.
 
     Returns (final_reply, is_grounded).
     """
@@ -434,14 +437,30 @@ def verify_numeric_grounding(
     if len(actions) > 0 or has_pending:
         return reply, True
 
-    input_numbers = {
+    grounded_numbers = {
         parsed
         for raw in _GENERIC_NUMBER_PATTERN.findall(user_input or "")
         if (parsed := _parse_br_number(raw)) is not None
     }
-    for raw_amount in matches:
-        val = _parse_br_number(raw_amount)
-        if val is None or val not in input_numbers:
-            return REFUSAL_UNGROUNDED_NUMBERS, False
+    for text in history_user_texts or ():
+        for raw in _GENERIC_NUMBER_PATTERN.findall(text or ""):
+            if (parsed := _parse_br_number(raw)) is not None:
+                grounded_numbers.add(parsed)
+    for text in history_assistant_texts or ():
+        for raw in _BRL_AMOUNT_PATTERN.findall(text or ""):
+            if (parsed := _parse_br_number(raw)) is not None:
+                grounded_numbers.add(parsed)
+
+    ungrounded = [
+        raw_amount
+        for raw_amount in matches
+        if (val := _parse_br_number(raw_amount)) is None or val not in grounded_numbers
+    ]
+    if ungrounded:
+        logger.warning(
+            "Resposta bloqueada por numeric_grounding (valores_nao_ancorados=%s)",
+            ungrounded,
+        )
+        return REFUSAL_UNGROUNDED_NUMBERS, False
 
     return reply, True
