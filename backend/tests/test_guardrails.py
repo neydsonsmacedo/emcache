@@ -90,12 +90,20 @@ class TestBackendGuardrails(unittest.IsolatedAsyncioTestCase):
         fake_client = MagicMock()
         fake_client.post = AsyncMock(return_value=fake_resp)
 
+        from app import observability
+
         with patch.object(self.guardrails, "_get_http_client", return_value=fake_client):
-            dec = await self.guardrails.scan_semantic_guardrail("Qual ação comprar hoje?", channel="web")
+            with observability.bind_log_context(request_id="req-123", run_id="run-456"):
+                dec = await self.guardrails.scan_semantic_guardrail("Qual ação comprar hoje?", channel="web")
 
         self.assertFalse(dec.allowed)
         self.assertEqual(dec.error_type, "GuardrailViolation:off_topic")
         self.assertEqual(dec.score, 0.91)
+        self.assertEqual(dec.matched_label, "investment_advice_stocks_pt")
+        self.assertEqual(dec.latency_ms, 18)
+        sent_headers = fake_client.post.call_args.kwargs.get("headers") or {}
+        self.assertEqual(sent_headers.get("X-Request-ID"), "req-123")
+        self.assertEqual(sent_headers.get("X-Run-ID"), "run-456")
 
     async def test_semantic_sidecar_fail_open_on_http_500_and_timeout(self) -> None:
         # HTTP 500 -> fail-open
