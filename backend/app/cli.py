@@ -76,6 +76,69 @@ async def _run_command(args: argparse.Namespace) -> int:
             print(f"llm_calls removidas: {deleted}")
             return 0
 
+        if args.command == "traces":
+            from app import metrics_service
+
+            runs = await metrics_service.list_runs(
+                args.user_id,
+                status=args.status,
+                channel=args.channel,
+                limit=args.last,
+            )
+            if args.json:
+                _print_json({"results": runs})
+                return 0
+            if not runs:
+                print("Nenhuma execução encontrada.")
+                return 0
+            for r in runs:
+                tools = ",".join(r.get("tools_used") or []) or "-"
+                err = f" | err={r.get('error_type')}: {r.get('error_message')}" if r.get("error_type") else ""
+                print(
+                    f"{r['started_at']} | {r['id']} | ch={r['channel']} | "
+                    f"status={r['status']} | {r['latency_ms']}ms | tools={tools}{err}"
+                )
+            return 0
+
+        if args.command == "trace":
+            from app import metrics_service
+
+            detail = await metrics_service.get_run_detail(args.run_id)
+            if not detail:
+                print(f"Execução não encontrada: {args.run_id}", file=sys.stderr)
+                return 4
+            if args.json:
+                _print_json(detail)
+                return 0
+            run = detail["run"]
+            print(
+                f"Run {run['id']} | user={run.get('user_id')} | session={run.get('session_id')} | "
+                f"channel={run['channel']} | status={run['status']} | latency={run['latency_ms']}ms"
+            )
+            if run.get("error_type"):
+                print(f"Error: {run['error_type']} - {run.get('error_message')}")
+            print("\n--- Timeline ---")
+            for ev in detail["events"]:
+                dur = f" ({ev['duration_ms']}ms)" if ev.get("duration_ms") is not None else ""
+                payload_str = (
+                    json.dumps(ev["payload"], default=str, ensure_ascii=False)
+                    if ev.get("payload") is not None
+                    else ""
+                )
+                print(
+                    f"[{ev['seq']:02d}] {ev['stage']} ({ev['component']}, {ev['status']}){dur} {payload_str}"
+                )
+            return 0
+
+        if args.command == "prune-traces":
+            from app import metrics_service
+
+            res = await metrics_service.prune_traces(args.days)
+            print(
+                f"Runs removidos: {res['runs_deleted']} | llm_calls removidas: {res['calls_deleted']}"
+            )
+            return 0
+
         if args.command == "chat":
             return await _chat(args)
 
@@ -256,6 +319,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_prune = sub.add_parser("metrics-prune", help="Delete old detailed llm_calls rows.")
     p_prune.add_argument("--older-than-days", type=int, default=180, dest="older_than_days")
+
+    p_traces = sub.add_parser("traces", help="List recent agent runs.")
+    p_traces.add_argument("--last", type=int, default=10, help="Number of runs to show (default: 10)")
+    p_traces.add_argument("--status", default=None, help="Filter by status (e.g. blocked_guardrail)")
+    p_traces.add_argument("--channel", default=None, help="Filter by channel (e.g. web, telegram)")
+    p_traces.add_argument("--user-id", dest="user_id", default=None, help="Filter by user UUID")
+    p_traces.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_trace = sub.add_parser("trace", help="Show step-by-step timeline for a run_id.")
+    p_trace.add_argument("run_id", help="Agent run UUID")
+    p_trace.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_prune_traces = sub.add_parser("prune-traces", help="Delete old agent_runs and agent_run_events.")
+    p_prune_traces.add_argument("--days", type=int, default=30, help="Retention window in days (default: 30)")
 
     p_chat = sub.add_parser("chat", help="Talk to the Otto agent (interactive or one-shot).")
     p_chat.add_argument("message", nargs="?", default=None, help="One-shot text message")

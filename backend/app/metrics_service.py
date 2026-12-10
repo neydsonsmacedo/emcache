@@ -92,3 +92,56 @@ async def prune_calls(older_than_days: int) -> int:
     async with db.pool.connection() as conn:
         res = await conn.execute(load_sql("llm_metrics/prune.sql"), {"days": older_than_days})
         return res.rowcount or 0
+
+
+async def list_runs(
+    user_id: UUID | str | None = None,
+    *,
+    status: str | None = None,
+    channel: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    params = {
+        **_params(user_id, date_from, date_to),
+        "status": status,
+        "channel": channel,
+        "limit": max(1, min(limit, 200)),
+        "offset": max(0, offset),
+    }
+    return await _fetch("llm_metrics/list_runs.sql", params)
+
+
+async def get_run_detail(
+    run_id: UUID | str,
+    *,
+    user_id: UUID | str | None = None,
+) -> dict[str, Any] | None:
+    params = {
+        "run_id": str(run_id),
+        "user_id": str(user_id) if user_id else None,
+    }
+    run = await _fetch("llm_metrics/get_run_by_id.sql", params, one=True)
+    if not run:
+        return None
+    calls = await _fetch("llm_metrics/list_run_calls.sql", {"run_id": str(run_id)})
+    events = await _fetch("llm_metrics/list_run_events.sql", {"run_id": str(run_id)})
+    return {
+        "run": run,
+        "calls": calls,
+        "events": events,
+    }
+
+
+async def prune_traces(older_than_days: int) -> dict[str, int]:
+    if older_than_days < 1:
+        raise ValueError("older_than_days deve ser >= 1")
+    async with db.pool.connection() as conn:
+        res_runs = await conn.execute(load_sql("llm_metrics/prune_runs.sql"), {"days": older_than_days})
+        res_calls = await conn.execute(load_sql("llm_metrics/prune.sql"), {"days": older_than_days})
+        return {
+            "runs_deleted": res_runs.rowcount or 0,
+            "calls_deleted": res_calls.rowcount or 0,
+        }
