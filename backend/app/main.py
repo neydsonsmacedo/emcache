@@ -3,10 +3,10 @@ import time
 from contextlib import asynccontextmanager
 from datetime import date
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -18,6 +18,7 @@ from app import (
     llm_client,
     llm_registry,
     metrics_service,
+    observability,
     reconcile_service,
     sync_service,
 )
@@ -27,7 +28,7 @@ from app.config import settings
 from app.llm_metrics import LLMMetricsCallbackHandler, MetricsRecorder
 from app.pluggy_client import PluggyNotConfiguredError, pluggy_client
 
-logging.basicConfig(level=logging.INFO)
+observability.setup_logging()
 logger = logging.getLogger("emcache.api")
 
 
@@ -56,6 +57,15 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or str(uuid4())
+    with observability.bind_log_context(request_id=request_id):
+        response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
 
 app.include_router(auth_router)
 app.include_router(chat_router)
@@ -752,3 +762,39 @@ async def llm_metrics_tools(
     return {
         "results": await metrics_service.get_tools_usage(_user_uuid(current_user), date_from, date_to)
     }
+
+
+@app.get("/api/metrics/llm/runs")
+async def llm_metrics_runs(
+    status: str | None = None,
+    channel: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    limit: int = Query(default=20, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
+) -> dict[str, Any]:
+    try:
+        rows = await metrics_service.list_runs(
+            _user_uuid(current_user),
+            status=status,
+            channel=channel,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"results": rows}
+
+
+@app.get("/api/metrics/llm/runs/{run_id}")
+async def llm_metrics_run_detail(
+    run_id: UUID,
+    current_user: dict[str, Any] = Depends(auth_service.get_current_user),
+) -> dict[str, Any]:
+    detail = await metrics_service.get_run_detail(run_id, user_id=_user_uuid(current_user))
+    if not detail:
+        raise HTTPException(status_code=404, detail="Execução não encontrada")
+    return detail
