@@ -12,10 +12,16 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Literal
 
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("emcache.guardrails")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(_handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
 
 DEFAULT_MODEL_NAME = os.getenv(
     "GUARDRAIL_MODEL_NAME",
@@ -226,8 +232,26 @@ async def health() -> dict[str, Any]:
 
 
 @app.post("/scan", response_model=ScanResponse)
-async def scan(body: ScanRequest) -> ScanResponse:
+async def scan(body: ScanRequest, request: Request) -> ScanResponse:
     if _scanner is None:
         raise HTTPException(status_code=503, detail="Scanner ainda não inicializado")
     result = await _scanner.scan(body.text, threshold=body.threshold)
+    request_id = request.headers.get("X-Request-ID")
+    run_id = request.headers.get("X-Run-ID")
+    logger.info(
+        json.dumps(
+            {
+                "event": "guardrail_scan",
+                "request_id": request_id,
+                "run_id": run_id,
+                "channel": body.channel,
+                "allowed": result["allowed"],
+                "category": result["category"],
+                "score": result["score"],
+                "matched_label": result["matched_label"],
+                "latency_ms": result["latency_ms"],
+            },
+            ensure_ascii=False,
+        )
+    )
     return ScanResponse(**result)

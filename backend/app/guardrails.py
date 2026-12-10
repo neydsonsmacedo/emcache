@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from app import db
+from app import db, observability
 from app.config import settings
 from app.sql_loader import load_sql
 
@@ -139,6 +139,8 @@ class GuardrailDecision:
     reply: str | None = None
     category: str = "safe"
     score: float | None = None
+    matched_label: str | None = None
+    latency_ms: int | None = None
 
     @property
     def error_type(self) -> str | None:
@@ -300,11 +302,17 @@ async def scan_semantic_guardrail(text: str, channel: str = "web") -> GuardrailD
         "channel": channel,
         "threshold": settings.guardrail_injection_threshold,
     }
+    headers: dict[str, str] = {}
+    if req_id := observability.request_id_var.get():
+        headers["X-Request-ID"] = req_id
+    if run_id := observability.run_id_var.get():
+        headers["X-Run-ID"] = run_id
     try:
         client = _get_http_client()
         resp = await client.post(
             url,
             json=payload,
+            headers=headers or None,
             timeout=settings.guardrail_timeout_seconds,
         )
         if resp.status_code >= 400:
@@ -315,11 +323,16 @@ async def scan_semantic_guardrail(text: str, channel: str = "web") -> GuardrailD
         logger.warning("Guardrails sidecar indisponível/timeout (fail-open): %s", exc)
         return GuardrailDecision(allowed=True)
 
+    matched_label = data.get("matched_label")
+    latency_ms = data.get("latency_ms")
+
     if data.get("allowed", True):
         return GuardrailDecision(
             allowed=True,
             category=str(data.get("category", "safe")),
             score=data.get("score"),
+            matched_label=matched_label,
+            latency_ms=latency_ms,
         )
 
     category = str(data.get("category") or "injection")
@@ -330,6 +343,8 @@ async def scan_semantic_guardrail(text: str, channel: str = "web") -> GuardrailD
             reply=REFUSAL_OFF_TOPIC,
             category="off_topic",
             score=data.get("score"),
+            matched_label=matched_label,
+            latency_ms=latency_ms,
         )
     return GuardrailDecision(
         allowed=False,
@@ -337,6 +352,8 @@ async def scan_semantic_guardrail(text: str, channel: str = "web") -> GuardrailD
         reply=REFUSAL_INJECTION,
         category=category,
         score=data.get("score"),
+        matched_label=matched_label,
+        latency_ms=latency_ms,
     )
 
 
@@ -414,7 +431,7 @@ def _parse_br_number(raw: str) -> float | None:
         return None
 
 
-def verify_numeric_grounding(
+def verify_numeric_grounding_detailed(
     reply: str,
     *,
     actions: list[dict[str, Any]],
@@ -422,20 +439,25 @@ def verify_numeric_grounding(
     user_input: str,
     history_user_texts: Iterable[str] | None = None,
     history_assistant_texts: Iterable[str] | None = None,
-) -> tuple[str, bool]:
-    """Ensure monetary values (R$ ...) in the reply are grounded in tools, pending tx, or context.
-
-    Returns (final_reply, is_grounded).
-    """
+) -> tuple[str, bool, dict[str, Any]]:
+    """Ensure monetary values (R$ ...) in the reply are grounded, returning trace details."""
+    details: dict[str, Any] = {
+        "brl_amounts": [],
+        "grounded_numbers": [],
+        "ungrounded_amounts": [],
+        "actions_count": len(actions),
+        "has_pending": has_pending,
+    }
     if not settings.guardrail_enabled or not reply:
-        return reply, True
+        return reply, True, details
 
     matches = _BRL_AMOUNT_PATTERN.findall(reply)
+    details["brl_amounts"] = list(matches)
     if not matches:
-        return reply, True
+        return reply, True, details
 
     if len(actions) > 0 or has_pending:
-        return reply, True
+        return reply, True, details
 
     grounded_numbers = {
         parsed
@@ -451,16 +473,42 @@ def verify_numeric_grounding(
             if (parsed := _parse_br_number(raw)) is not None:
                 grounded_numbers.add(parsed)
 
+    details["grounded_numbers"] = sorted(grounded_numbers)
     ungrounded = [
         raw_amount
         for raw_amount in matches
         if (val := _parse_br_number(raw_amount)) is None or val not in grounded_numbers
     ]
+    details["ungrounded_amounts"] = ungrounded
     if ungrounded:
         logger.warning(
             "Resposta bloqueada por numeric_grounding (valores_nao_ancorados=%s)",
             ungrounded,
         )
-        return REFUSAL_UNGROUNDED_NUMBERS, False
+        return REFUSAL_UNGROUNDED_NUMBERS, False, details
 
-    return reply, True
+    return reply, True, details
+
+
+def verify_numeric_grounding(
+    reply: str,
+    *,
+    actions: list[dict[str, Any]],
+    has_pending: bool,
+    user_input: str,
+    history_user_texts: Iterable[str] | None = None,
+    history_assistant_texts: Iterable[str] | None = None,
+) -> tuple[str, bool]:
+    """Ensure monetary values (R$ ...) in the reply are grounded in tools, pending tx, or context.
+
+    Returns (final_reply, is_grounded).
+    """
+    final_reply, grounded, _ = verify_numeric_grounding_detailed(
+        reply,
+        actions=actions,
+        has_pending=has_pending,
+        user_input=user_input,
+        history_user_texts=history_user_texts,
+        history_assistant_texts=history_assistant_texts,
+    )
+    return final_reply, grounded

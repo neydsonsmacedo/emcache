@@ -64,6 +64,16 @@ class Settings(BaseSettings):
     guardrail_max_transaction_cents: int = 100_000_000
     guardrail_max_writes_per_turn: int = 3
 
+    log_level: str = "INFO"
+    log_format: str = "json"
+    log_file_path: str = ""
+    log_max_bytes: int = 20_000_000
+    log_backup_count: int = 5
+    agent_trace_enabled: bool = True
+    agent_trace_capture_content: bool = True
+    agent_trace_max_chars: int = 2000
+    agent_trace_retention_days: int = 30
+
     @property
     def cors_origins(self) -> list[str]:
         return [o.strip() for o in self.cors_allowed_origins.split(",") if o.strip()]
