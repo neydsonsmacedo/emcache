@@ -6,6 +6,7 @@ Output: AgentResponse(reply, transaction, actions, ...)
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -15,8 +16,8 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import ModelFallbackMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
-from app import db, financial_service as fs, guardrails, llm_client, llm_registry
-from app.config import local_today
+from app import db, financial_service as fs, guardrails, llm_client, llm_registry, observability
+from app.config import local_today, settings
 from app.llm_metrics import LLMMetricsCallbackHandler, MetricsRecorder
 from app.agent_prompt import build_system_prompt
 from app.agent_tools import ToolContext, build_tools, dump_result
@@ -48,6 +49,7 @@ class AgentResponse:
     transcript: str | None = None
     transaction: dict[str, Any] | None = None
     actions: list[dict[str, Any]] = field(default_factory=list)
+    run_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -57,6 +59,7 @@ class AgentResponse:
             "transcript": self.transcript,
             "transaction": self.transaction,
             "actions": self.actions,
+            "run_id": self.run_id,
         }
 
 
@@ -170,23 +173,31 @@ async def handle_message(
 ) -> AgentResponse:
     """Process one user message and persist run/LLM metrics (never breaks the reply)."""
     recorder = MetricsRecorder(user_id=user_id, channel=channel)
-    try:
-        response = await _handle(
-            recorder=recorder,
-            user_id=user_id,
-            channel=channel,
-            message=message,
-            media=media,
-            external_session_id=external_session_id,
-            today=today,
-        )
-    except Exception as exc:
-        recorder.status = "error"
-        recorder.set_error(exc)
+    with observability.bind_log_context(run_id=str(recorder.run_id), channel=channel):
+        try:
+            response = await _handle(
+                recorder=recorder,
+                user_id=user_id,
+                channel=channel,
+                message=message,
+                media=media,
+                external_session_id=external_session_id,
+                today=today,
+            )
+        except Exception as exc:
+            recorder.status = "error"
+            recorder.set_error(exc)
+            recorder.record_event(
+                "reply_final",
+                "agent",
+                {"status": "error", "error_type": recorder.error_type, "error_message": recorder.error_message},
+                status="error",
+                duration_ms=int((time.perf_counter() - recorder._t0) * 1000),
+            )
+            await recorder.flush()
+            raise
         await recorder.flush()
-        raise
-    await recorder.flush()
-    return response
+        return response
 
 
 def _block_response(
@@ -206,6 +217,7 @@ def _block_response(
         session_id=str(session_id),
         input_type=input_type,
         transcript=transcript,
+        run_id=str(recorder.run_id),
     )
 
 
@@ -224,18 +236,50 @@ async def _handle(
     )
     session_id = session["id"]
     recorder.session_id = str(session_id)
+    observability.update_log_context(session_id=str(session_id))
+
+    recorder.record_event(
+        "input_received",
+        "agent",
+        {
+            "channel": channel,
+            "has_media": media is not None,
+            "media_kind": media.kind if media else None,
+            **({"message_preview": message} if settings.agent_trace_capture_content and message else {}),
+        },
+    )
 
     rate_decision = guardrails.check_rate_limit(user_id)
     if not rate_decision.allowed:
+        recorder.record_event(
+            "guardrail_rate_quota",
+            "guardrail",
+            {"rule": rate_decision.rule, "category": rate_decision.category},
+            status="blocked",
+        )
         return _block_response(recorder=recorder, decision=rate_decision, session_id=session_id)
 
     length_decision = guardrails.check_message_length(message)
     if not length_decision.allowed:
+        recorder.record_event(
+            "guardrail_rate_quota",
+            "guardrail",
+            {"rule": length_decision.rule, "category": length_decision.category},
+            status="blocked",
+        )
         return _block_response(recorder=recorder, decision=length_decision, session_id=session_id)
 
     quota_decision = await guardrails.check_daily_quota(user_id)
     if not quota_decision.allowed:
+        recorder.record_event(
+            "guardrail_rate_quota",
+            "guardrail",
+            {"rule": quota_decision.rule, "category": quota_decision.category},
+            status="blocked",
+        )
         return _block_response(recorder=recorder, decision=quota_decision, session_id=session_id)
+
+    recorder.record_event("guardrail_rate_quota", "guardrail", {"status": "allowed"})
 
     chat_chain = await llm_registry.resolve_llm_chain(user_id, "chat")
     if not chat_chain:
@@ -243,6 +287,20 @@ async def _handle(
 
     if media is None and message and message.strip():
         pre_decision = await guardrails.check_input(message.strip(), channel=channel)
+        recorder.record_event(
+            "guardrail_input",
+            "guardrail",
+            {
+                "source": "text",
+                "rule": pre_decision.rule,
+                "category": pre_decision.category,
+                "score": pre_decision.score,
+                "matched_label": pre_decision.matched_label,
+                "latency_ms": pre_decision.latency_ms,
+            },
+            status="ok" if pre_decision.allowed else "blocked",
+            duration_ms=pre_decision.latency_ms,
+        )
         if not pre_decision.allowed:
             return _block_response(recorder=recorder, decision=pre_decision, session_id=session_id)
 
@@ -259,11 +317,14 @@ async def _handle(
         return AgentResponse(
             reply="Não consegui entender o arquivo enviado. Pode mandar em texto?",
             session_id=str(session_id),
+            run_id=str(recorder.run_id),
         )
     recorder.input_type = input_type
     if not text:
         return AgentResponse(
-            reply="Não recebi nenhum conteúdo. Pode repetir?", session_id=str(session_id)
+            reply="Não recebi nenhum conteúdo. Pode repetir?",
+            session_id=str(session_id),
+            run_id=str(recorder.run_id),
         )
 
     scan_text = (
@@ -273,6 +334,20 @@ async def _handle(
     )
     if media is not None:
         media_decision = await guardrails.check_input(scan_text, channel=channel)
+        recorder.record_event(
+            "guardrail_input",
+            "guardrail",
+            {
+                "source": "media",
+                "rule": media_decision.rule,
+                "category": media_decision.category,
+                "score": media_decision.score,
+                "matched_label": media_decision.matched_label,
+                "latency_ms": media_decision.latency_ms,
+            },
+            status="ok" if media_decision.allowed else "blocked",
+            duration_ms=media_decision.latency_ms,
+        )
         if not media_decision.allowed:
             return _block_response(
                 recorder=recorder,
@@ -287,6 +362,7 @@ async def _handle(
     institutions = await db.list_institutions()
 
     canary_token = guardrails.generate_canary_token()
+    recorder.add_secret(canary_token)
     system = build_system_prompt(
         today=today or local_today(),
         institutions=institutions,
@@ -295,6 +371,18 @@ async def _handle(
     )
     history_messages = _history_messages(history)
     messages: list[BaseMessage] = [*history_messages, HumanMessage(content=text)]
+
+    recorder.record_event(
+        "context_built",
+        "agent",
+        {
+            "history_total": len(history),
+            "history_kept": len(history_messages),
+            "history_filtered": len(history) - len(history_messages),
+            "has_pending_tx": pending is not None,
+            "models_chain": [f"{t.provider}:{t.model}" for t in chat_chain],
+        },
+    )
 
     await db.append_chat_message(
         session_id=session_id,
@@ -367,14 +455,17 @@ async def _handle(
         used_fallback = True
         recorder.status = "fallback_reply"
     else:
+        raw_reply = reply
         reply, leak_rule = guardrails.sanitize_output(reply, canary_token=canary_token)
+        grounded = True
+        grounding_details: dict[str, Any] = {}
         if leak_rule:
             used_guardrail_block = True
             recorder.status = "blocked_guardrail"
             recorder.error_type = f"GuardrailViolation:{leak_rule}"
             recorder.error_message = f"Output blocked by {leak_rule}"
         else:
-            reply, grounded = guardrails.verify_numeric_grounding(
+            reply, grounded, grounding_details = guardrails.verify_numeric_grounding_detailed(
                 reply,
                 actions=actions,
                 has_pending=pending is not None,
@@ -391,6 +482,17 @@ async def _handle(
                 recorder.status = "blocked_guardrail"
                 recorder.error_type = "GuardrailViolation:numeric_grounding"
                 recorder.error_message = "Ungrounded monetary value in output"
+        recorder.record_event(
+            "guardrail_output",
+            "guardrail",
+            {
+                "leak_rule": leak_rule,
+                "grounded": grounded,
+                **grounding_details,
+                **({"raw_reply_preview": raw_reply} if settings.agent_trace_capture_content else {}),
+            },
+            status="blocked" if used_guardrail_block else "ok",
+        )
 
     tx = await _sync_session_pending(session_id, ctx, pending_id)
     if tx:
@@ -411,11 +513,28 @@ async def _handle(
         content=reply,
         channel=channel,
         metadata={
+            "run_id": str(recorder.run_id),
             "actions": actions,
             "transaction": tx_meta,
             **({"is_fallback": True} if used_fallback else {}),
             **({"is_guardrail_block": True} if used_guardrail_block else {}),
         },
+    )
+
+    total_latency_ms = int((time.perf_counter() - recorder._t0) * 1000)
+    recorder.record_event(
+        "reply_final",
+        "agent",
+        {
+            "status": recorder.status,
+            "used_fallback": used_fallback,
+            "used_guardrail_block": used_guardrail_block,
+            "tools_used": recorder.tools_used,
+            "latency_ms": total_latency_ms,
+            **({"reply_preview": reply} if settings.agent_trace_capture_content else {}),
+        },
+        status=recorder.status,
+        duration_ms=total_latency_ms,
     )
 
     return AgentResponse(
@@ -425,4 +544,5 @@ async def _handle(
         transcript=transcript,
         transaction=json.loads(dump_result(tx)) if tx else None,
         actions=actions,
+        run_id=str(recorder.run_id),
     )

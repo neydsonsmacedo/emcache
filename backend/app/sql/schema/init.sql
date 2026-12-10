@@ -371,6 +371,21 @@ CREATE INDEX IF NOT EXISTS idx_llm_calls_user_created ON llm_calls (user_id, cre
 CREATE INDEX IF NOT EXISTS idx_llm_calls_model_created ON llm_calls (model, created_at);
 CREATE INDEX IF NOT EXISTS idx_llm_calls_run ON llm_calls (run_id);
 
+CREATE TABLE IF NOT EXISTS agent_run_events (
+    id BIGSERIAL PRIMARY KEY,
+    run_id UUID NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+    seq SMALLINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    stage VARCHAR(40) NOT NULL,
+    component VARCHAR(30) NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'ok',
+    duration_ms INTEGER,
+    payload JSONB
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_run_events_run_seq ON agent_run_events (run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_agent_run_events_created ON agent_run_events (created_at);
+
 CREATE TABLE IF NOT EXISTS llm_model_pricing (
     provider VARCHAR(30) NOT NULL,
     model VARCHAR(120) NOT NULL,
