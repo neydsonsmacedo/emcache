@@ -12,7 +12,7 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 
-from app import agent_service, guardrails, metrics_service, observability
+from app import agent_service, guardrails, llm_registry, metrics_service, observability
 from app.config import settings
 from app.llm_metrics import LLMMetricsCallbackHandler, MetricsRecorder
 
@@ -134,7 +134,13 @@ class TestObservability(unittest.IsolatedAsyncioTestCase):
         guardrails.rate_limiter.reset()
         user_id = uuid4()
         session_id = uuid4()
-        fake_target = SimpleNamespace(provider="openai", model="gpt-4o-mini", config_id=uuid4())
+        fake_target = llm_registry.LLMTarget(
+            provider="openai",
+            base_url="https://api.openai.com/v1",
+            api_key="sk-test",
+            chat_model="gpt-4o-mini",
+            config_id=uuid4(),
+        )
 
         fake_agent = MagicMock()
         fake_agent.ainvoke = AsyncMock(

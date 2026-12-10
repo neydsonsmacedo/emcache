@@ -380,7 +380,7 @@ async def _handle(
             "history_kept": len(history_messages),
             "history_filtered": len(history) - len(history_messages),
             "has_pending_tx": pending is not None,
-            "models_chain": [f"{t.provider}:{t.model}" for t in chat_chain],
+            "models_chain": [f"{t.provider}:{t.model_for('chat')}" for t in chat_chain],
         },
     )
 
