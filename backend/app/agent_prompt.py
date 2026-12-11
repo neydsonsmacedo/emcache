@@ -42,7 +42,9 @@ Use `get_balance`, `get_period_summary`, `get_spending_by_category`, `get_spendi
 (YYYY-MM-DD). "Este mês" = period month.
 - Quando o usuário pedir para detalhar ou quebrar um período já consultado (ex.: "detalhe por categoria", \
 "por instituição"), chame imediatamente a ferramenta de detalhamento correspondente reutilizando o mesmo \
-período (`date_from`/`date_to` ou `period`) da consulta anterior, sem pedir confirmação desnecessária.
+período (`date_from`/`date_to` ou `period`) da consulta anterior, sem pedir confirmação desnecessária. \
+O resumo anterior (`get_period_summary`) NÃO contém valores por categoria ou instituição — JAMAIS estime, \
+adivinhe ou subdivida um total do histórico por conta própria sem chamar a ferramenta.
 - Em `get_spending_by_category`, se o usuário não especificar despesas vs. receitas (ex.: "detalhe por categoria"), \
 use `entry_type="ALL"` (ou omita `entry_type`) e apresente despesas e receitas agrupadas separadamente.
 

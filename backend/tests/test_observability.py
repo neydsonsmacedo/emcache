@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 
 from app import agent_service, guardrails, llm_registry, metrics_service, observability
@@ -57,6 +57,10 @@ class TestObservability(unittest.IsolatedAsyncioTestCase):
         canary = "OTTO-CANARY-ABCDEF123456"
         data = {
             "api_key": "should_hide",
+            "access_token": "secret_access",
+            "prompt_tokens": 120,
+            "completion_tokens": 45,
+            "total_tokens": 165,
             "nested": [
                 {"authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"},
                 {"text": f"segredo {canary} e AIzaSyD12345678901234567890123456789012"},
@@ -65,6 +69,10 @@ class TestObservability(unittest.IsolatedAsyncioTestCase):
         }
         redacted = observability.redact_sensitive(data, extra_secrets=(canary,), max_chars=30)
         self.assertEqual(redacted["api_key"], "[REDACTED]")
+        self.assertEqual(redacted["access_token"], "[REDACTED]")
+        self.assertEqual(redacted["prompt_tokens"], 120)
+        self.assertEqual(redacted["completion_tokens"], 45)
+        self.assertEqual(redacted["total_tokens"], 165)
         self.assertEqual(redacted["nested"][0]["authorization"], "[REDACTED]")
         self.assertNotIn(canary, redacted["nested"][1]["text"])
         self.assertNotIn("AIzaSy", redacted["nested"][1]["text"])
@@ -144,12 +152,22 @@ class TestObservability(unittest.IsolatedAsyncioTestCase):
 
         fake_agent = MagicMock()
         fake_agent.ainvoke = AsyncMock(
-            return_value={
-                "messages": [
-                    HumanMessage(content="Quanto gastei hoje?"),
-                    AIMessage(content="Você gastou R$ 999,99 hoje."),
-                ]
-            }
+            side_effect=[
+                {
+                    "messages": [
+                        HumanMessage(content="Quanto gastei hoje?"),
+                        AIMessage(content="Você gastou R$ 999,99 hoje."),
+                    ]
+                },
+                {
+                    "messages": [
+                        HumanMessage(content="Quanto gastei hoje?"),
+                        AIMessage(content="Você gastou R$ 999,99 hoje."),
+                        HumanMessage(content="ERRO INTERNO"),
+                        AIMessage(content="Você gastou R$ 999,99 hoje."),
+                    ]
+                },
+            ]
         )
 
         captured_recorders: list[MetricsRecorder] = []
@@ -181,6 +199,8 @@ class TestObservability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(captured_recorders), 1)
         rec = captured_recorders[0]
         self.assertEqual(rec.status, "blocked_guardrail")
+        retry_events = [e for e in rec.events if e["stage"] == "guardrail_output_retry"]
+        self.assertEqual(len(retry_events), 1)
         guardrail_out = [e for e in rec.events if e["stage"] == "guardrail_output"]
         self.assertEqual(len(guardrail_out), 1)
         self.assertEqual(guardrail_out[0]["status"], "blocked")
@@ -190,6 +210,73 @@ class TestObservability(unittest.IsolatedAsyncioTestCase):
         assistant_meta = mock_append.call_args_list[-1].kwargs["metadata"]
         self.assertEqual(assistant_meta["run_id"], resp.run_id)
         self.assertTrue(assistant_meta["is_guardrail_block"])
+
+    async def test_agent_service_recovers_with_retry_when_tool_is_called(self) -> None:
+        guardrails.rate_limiter.reset()
+        user_id = uuid4()
+        session_id = uuid4()
+        fake_target = llm_registry.LLMTarget(
+            provider="openai",
+            base_url="https://api.openai.com/v1",
+            api_key="sk-test",
+            chat_model="gpt-4o-mini",
+            config_id=uuid4(),
+        )
+
+        fake_agent = MagicMock()
+        fake_agent.ainvoke = AsyncMock(
+            side_effect=[
+                {
+                    "messages": [
+                        HumanMessage(content="Detalhe por categoria"),
+                        AIMessage(content="Alimentação: R$ 500,00"),
+                    ]
+                },
+                {
+                    "messages": [
+                        HumanMessage(content="Detalhe por categoria"),
+                        AIMessage(content="Alimentação: R$ 500,00"),
+                        HumanMessage(content="ERRO INTERNO"),
+                        ToolMessage(
+                            content='{"rows": [{"categoria": "Alimentação", "total_cents": 12345}]}',
+                            name="get_spending_by_category",
+                            tool_call_id="tc1",
+                        ),
+                        AIMessage(content="Alimentação: R$ 123,45"),
+                    ]
+                },
+            ]
+        )
+
+        captured_recorders: list[MetricsRecorder] = []
+
+        async def spy_flush(self: MetricsRecorder) -> None:
+            captured_recorders.append(self)
+
+        with (
+            patch.object(agent_service.db, "get_or_create_chat_session", AsyncMock(return_value={"id": session_id, "pending_transaction_id": None})),
+            patch.object(agent_service.db, "list_chat_messages", AsyncMock(return_value=[])),
+            patch.object(agent_service.db, "list_institutions", AsyncMock(return_value=[])),
+            patch.object(agent_service.db, "append_chat_message", AsyncMock()),
+            patch.object(agent_service.llm_registry, "resolve_llm_chain", AsyncMock(return_value=[fake_target])),
+            patch.object(agent_service.llm_client, "build_chat_model", return_value=MagicMock()),
+            patch.object(agent_service, "create_agent", return_value=fake_agent),
+            patch.object(guardrails, "check_daily_quota", AsyncMock(return_value=guardrails.GuardrailDecision(allowed=True))),
+            patch.object(guardrails, "scan_semantic_guardrail", AsyncMock(return_value=guardrails.GuardrailDecision(allowed=True, category="safe", score=0.1))),
+            patch.object(MetricsRecorder, "flush", spy_flush),
+        ):
+            resp = await agent_service.handle_message(
+                user_id=user_id,
+                channel="web",
+                message="Detalhe por categoria",
+            )
+
+        self.assertEqual(resp.reply, "Alimentação: R$ 123,45")
+        self.assertEqual(resp.actions, [{"tool": "get_spending_by_category", "ok": True}])
+        rec = captured_recorders[0]
+        self.assertEqual(rec.status, "success")
+        self.assertEqual([e["stage"] for e in rec.events if e["stage"] == "guardrail_output_retry"], ["guardrail_output_retry"])
+        self.assertEqual([e["status"] for e in rec.events if e["stage"] == "guardrail_output"], ["ok"])
 
     async def test_metrics_recorder_flush_is_fail_open(self) -> None:
         recorder = MetricsRecorder(user_id=uuid4(), channel="web")

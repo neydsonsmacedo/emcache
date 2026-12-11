@@ -408,6 +408,25 @@ async def _handle(
     used_fallback = False
     used_guardrail_block = False
 
+    agent = None
+    invoke_config = {
+        "recursion_limit": RECURSION_LIMIT,
+        "run_name": "otto_agent",
+        "callbacks": [LLMMetricsCallbackHandler(recorder)],
+    }
+
+    def _extract_turn_output(msgs: list[BaseMessage]) -> tuple[list[dict[str, Any]], str]:
+        turn_actions: list[dict[str, Any]] = []
+        turn_reply = ""
+        for m in msgs:
+            if isinstance(m, ToolMessage):
+                turn_actions.append({"tool": m.name, "ok": '"error"' not in str(m.content)})
+        for m in reversed(msgs):
+            if isinstance(m, AIMessage) and not m.tool_calls:
+                turn_reply = _text_of(m)
+                break
+        return turn_actions, turn_reply
+
     try:
         models = [llm_client.build_chat_model(t, "chat", index=i) for i, t in enumerate(chat_chain)]
         middleware = [ModelFallbackMiddleware(*models[1:])] if len(models) > 1 else []
@@ -417,27 +436,109 @@ async def _handle(
             system_prompt=system,
             middleware=middleware,
         )
-        result = await agent.ainvoke(
-            {"messages": messages},
-            config={
-                "recursion_limit": RECURSION_LIMIT,
-                "run_name": "otto_agent",
-                "callbacks": [LLMMetricsCallbackHandler(recorder)],
-            },
-        )
+        result = await agent.ainvoke({"messages": messages}, config=invoke_config)
         new_messages = result["messages"][len(messages):]
-        for m in new_messages:
-            if isinstance(m, ToolMessage):
-                actions.append({"tool": m.name, "ok": '"error"' not in str(m.content)})
-        for m in reversed(new_messages):
-            if isinstance(m, AIMessage) and not m.tool_calls:
-                reply = _text_of(m)
-                break
+        actions, reply = _extract_turn_output(new_messages)
     except Exception as exc:
         logger.exception("Erro na execução do agente")
         recorder.set_error(exc)
         had_exception = True
         reply = ""
+
+    if reply:
+        raw_reply = reply
+        reply, leak_rule = guardrails.sanitize_output(reply, canary_token=canary_token)
+        grounded = True
+        grounding_details: dict[str, Any] = {}
+        if not leak_rule:
+            history_user_texts = [
+                _text_of(m) for m in history_messages if isinstance(m, HumanMessage)
+            ]
+            history_assistant_texts = [
+                _text_of(m) for m in history_messages if isinstance(m, AIMessage)
+            ]
+            reply, grounded, grounding_details = guardrails.verify_numeric_grounding_detailed(
+                reply,
+                actions=actions,
+                has_pending=pending is not None,
+                user_input=scan_text,
+                history_user_texts=history_user_texts,
+                history_assistant_texts=history_assistant_texts,
+            )
+            if not grounded and not actions and agent is not None:
+                recorder.record_event(
+                    "guardrail_output_retry",
+                    "guardrail",
+                    {
+                        **grounding_details,
+                        **({"raw_reply_preview": raw_reply} if settings.agent_trace_capture_content else {}),
+                    },
+                    status="retry",
+                )
+                retry_messages: list[BaseMessage] = [
+                    *messages,
+                    AIMessage(content=raw_reply),
+                    HumanMessage(
+                        content=(
+                            "ERRO INTERNO: Você respondeu com valores em R$ sem consultar nenhuma "
+                            "ferramenta. Chame agora a ferramenta de consulta adequada "
+                            "(get_spending_by_category, get_spending_by_institution ou get_period_summary) "
+                            "com o período correto antes de responder."
+                        )
+                    ),
+                ]
+                try:
+                    retry_result = await agent.ainvoke({"messages": retry_messages}, config=invoke_config)
+                    retry_new = retry_result["messages"][len(retry_messages):]
+                    retry_actions, retry_reply = _extract_turn_output(retry_new)
+                    actions.extend(retry_actions)
+                    if retry_reply:
+                        raw_reply = retry_reply
+                        reply, leak_rule = guardrails.sanitize_output(
+                            retry_reply, canary_token=canary_token
+                        )
+                        if not leak_rule:
+                            reply, grounded, grounding_details = (
+                                guardrails.verify_numeric_grounding_detailed(
+                                    reply,
+                                    actions=actions,
+                                    has_pending=pending is not None,
+                                    user_input=scan_text,
+                                    history_user_texts=history_user_texts,
+                                    history_assistant_texts=history_assistant_texts,
+                                )
+                            )
+                    else:
+                        new_messages = retry_new
+                        reply = ""
+                except Exception as exc:
+                    logger.exception("Erro no retry corretivo do agente")
+                    recorder.set_error(exc)
+                    had_exception = True
+                    reply = ""
+
+        if reply:
+            if leak_rule:
+                used_guardrail_block = True
+                recorder.status = "blocked_guardrail"
+                recorder.error_type = f"GuardrailViolation:{leak_rule}"
+                recorder.error_message = f"Output blocked by {leak_rule}"
+            elif not grounded:
+                used_guardrail_block = True
+                recorder.status = "blocked_guardrail"
+                recorder.error_type = "GuardrailViolation:numeric_grounding"
+                recorder.error_message = "Ungrounded monetary value in output"
+            recorder.record_event(
+                "guardrail_output",
+                "guardrail",
+                {
+                    "leak_rule": leak_rule,
+                    "grounded": grounded,
+                    **grounding_details,
+                    **({"raw_reply_preview": raw_reply} if settings.agent_trace_capture_content else {}),
+                },
+                status="blocked" if used_guardrail_block else "ok",
+            )
 
     if not reply:
         if not had_exception:
@@ -454,45 +555,6 @@ async def _handle(
         reply = FALLBACK_REPLY
         used_fallback = True
         recorder.status = "fallback_reply"
-    else:
-        raw_reply = reply
-        reply, leak_rule = guardrails.sanitize_output(reply, canary_token=canary_token)
-        grounded = True
-        grounding_details: dict[str, Any] = {}
-        if leak_rule:
-            used_guardrail_block = True
-            recorder.status = "blocked_guardrail"
-            recorder.error_type = f"GuardrailViolation:{leak_rule}"
-            recorder.error_message = f"Output blocked by {leak_rule}"
-        else:
-            reply, grounded, grounding_details = guardrails.verify_numeric_grounding_detailed(
-                reply,
-                actions=actions,
-                has_pending=pending is not None,
-                user_input=scan_text,
-                history_user_texts=[
-                    _text_of(m) for m in history_messages if isinstance(m, HumanMessage)
-                ],
-                history_assistant_texts=[
-                    _text_of(m) for m in history_messages if isinstance(m, AIMessage)
-                ],
-            )
-            if not grounded:
-                used_guardrail_block = True
-                recorder.status = "blocked_guardrail"
-                recorder.error_type = "GuardrailViolation:numeric_grounding"
-                recorder.error_message = "Ungrounded monetary value in output"
-        recorder.record_event(
-            "guardrail_output",
-            "guardrail",
-            {
-                "leak_rule": leak_rule,
-                "grounded": grounded,
-                **grounding_details,
-                **({"raw_reply_preview": raw_reply} if settings.agent_trace_capture_content else {}),
-            },
-            status="blocked" if used_guardrail_block else "ok",
-        )
 
     tx = await _sync_session_pending(session_id, ctx, pending_id)
     if tx:

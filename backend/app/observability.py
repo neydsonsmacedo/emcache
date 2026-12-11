@@ -36,6 +36,10 @@ _SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TOKEN_COUNTER_KEYS = frozenset(
+    {"prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens"}
+)
+
 _STANDARD_RECORD_ATTRS = frozenset(
     {
         "name",
@@ -154,7 +158,11 @@ def redact_sensitive(
             out: dict[str, Any] = {}
             for k, v in value.items():
                 key_str = str(k)
-                if _SENSITIVE_KEY_RE.search(key_str) and v is not None:
+                if (
+                    key_str not in _TOKEN_COUNTER_KEYS
+                    and _SENSITIVE_KEY_RE.search(key_str)
+                    and v is not None
+                ):
                     out[key_str] = "[REDACTED]"
                 else:
                     out[key_str] = _walk(v)
