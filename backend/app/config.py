@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     pluggy_client_secret: str = ""
     pluggy_base_url: str = "https://api.pluggy.ai"
     pluggy_webhook_url: str = ""
+    pluggy_webhook_secret: str = ""
+    pluggy_webhook_tolerance_seconds: int = 300
     pluggy_include_sandbox: bool = True
 
     llm_request_timeout_seconds: float = 60.0

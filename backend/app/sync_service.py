@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import logging
 import time
 from collections import defaultdict
@@ -127,20 +129,85 @@ async def _persist_transactions_batch(
     return total
 
 
+def verify_pluggy_webhook_signature(
+    raw_body: bytes,
+    signature_header: str | None,
+    secret: str,
+    *,
+    tolerance_seconds: int = 300,
+    now: float | None = None,
+) -> bool:
+    """Verify Pluggy X-Pluggy-Signature header (t=<unix_ts>,v1=<hex_hmac_sha256>)."""
+    cleaned_secret = secret.strip()
+    if not cleaned_secret or not signature_header:
+        return False
+
+    timestamp_str: str | None = None
+    signatures: list[str] = []
+    for entry in signature_header.split(","):
+        if "=" not in entry:
+            continue
+        key, val = entry.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if key == "t" and val:
+            timestamp_str = val
+        elif key == "v1" and val:
+            signatures.append(val)
+
+    if not timestamp_str or not signatures:
+        return False
+
+    try:
+        event_time = int(timestamp_str)
+    except ValueError:
+        return False
+
+    current_time = int(time.time() if now is None else now)
+    if tolerance_seconds > 0 and abs(current_time - event_time) > tolerance_seconds:
+        return False
+
+    signed_payload = f"{timestamp_str}.".encode("utf-8") + raw_body
+    expected = hmac.new(
+        cleaned_secret.encode("utf-8"),
+        signed_payload,
+        hashlib.sha256,
+    ).hexdigest()
+    return any(hmac.compare_digest(expected, sig.lower()) for sig in signatures)
+
+
+async def _resolve_webhook_user_id(item_id: str | None) -> str | None:
+    if not item_id:
+        return None
+    existing = await db.get_item_by_pluggy_id(item_id)
+    if existing and existing.get("user_id"):
+        return str(existing["user_id"])
+    return None
+
+
 async def handle_webhook_event(payload: dict[str, Any]) -> None:
     """Process Pluggy webhook events asynchronously."""
     event = payload.get("event")
+    event_id = payload.get("eventId")
     item_id = payload.get("itemId")
-    logger.info("Processing Pluggy webhook event=%s itemId=%s", event, item_id)
+    triggered_by = payload.get("triggeredBy")
+    logger.info(
+        "Processing Pluggy webhook event=%s eventId=%s itemId=%s triggeredBy=%s",
+        event,
+        event_id,
+        item_id,
+        triggered_by,
+    )
 
     try:
+        user_id = await _resolve_webhook_user_id(item_id)
         if event in ("item/created", "item/updated"):
             if item_id:
-                await sync_full_item(item_id)
+                await sync_full_item(item_id, user_id=user_id)
         elif event in ("item/error", "item/waiting_user_input"):
             if item_id:
                 item = await pluggy_client.get_item(item_id)
-                await db.upsert_item(item)
+                await db.upsert_item(item, user_id=user_id)
         elif event == "item/deleted":
             if item_id:
                 await db.delete_item_cascade(item_id)
@@ -148,9 +215,14 @@ async def handle_webhook_event(payload: dict[str, Any]) -> None:
             link = payload.get("createdTransactionsLinkV2") or payload.get("createdTransactionsLink")
             if link:
                 txs = await pluggy_client.get_transactions_by_link(link)
-                await _persist_transactions_batch(txs, fallback_item_id=item_id)
+                persisted = await _persist_transactions_batch(txs, fallback_item_id=item_id)
+                if user_id and persisted > 0:
+                    try:
+                        await reconcile_service.auto_reconcile_user(user_id)
+                    except Exception:
+                        logger.exception("Error running auto-reconciliation for user_id=%s", user_id)
             elif item_id:
-                await sync_full_item(item_id)
+                await sync_full_item(item_id, user_id=user_id)
         elif event == "transactions/updated":
             tx_ids = payload.get("transactionIds") or []
             fetched = []

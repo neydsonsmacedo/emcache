@@ -1,3 +1,4 @@
+import json
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -6,7 +7,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -318,10 +319,35 @@ async def get_transactions(
 
 @app.post("/api/pluggy/webhook")
 async def pluggy_webhook(
-    payload: dict[str, Any],
+    request: Request,
     background_tasks: BackgroundTasks,
+    x_pluggy_signature: str | None = Header(default=None),
 ) -> dict[str, bool]:
-    """Respond quickly (<5s) and process Pluggy webhook in the background."""
+    """Verify X-Pluggy-Signature, respond quickly (<5s), and process in background."""
+    secret = settings.pluggy_webhook_secret.strip()
+    if not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="PLUGGY_WEBHOOK_SECRET não configurado",
+        )
+
+    raw_body = await request.body()
+    if not sync_service.verify_pluggy_webhook_signature(
+        raw_body,
+        x_pluggy_signature,
+        secret,
+        tolerance_seconds=settings.pluggy_webhook_tolerance_seconds,
+    ):
+        logger.warning("Pluggy webhook rejeitado: X-Pluggy-Signature inválida")
+        raise HTTPException(status_code=401, detail="Assinatura do webhook inválida")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="JSON inválido") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload JSON inválido")
+
     background_tasks.add_task(sync_service.handle_webhook_event, payload)
     return {"received": True}
 
