@@ -10,7 +10,6 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  RotateCw,
   ShieldCheck,
   Wallet,
 } from 'lucide-react';
@@ -19,7 +18,6 @@ import {
   createPluggyConnectToken,
   fetchPluggyAccounts,
   fetchPluggyItems,
-  refreshPluggyItem,
   registerPluggyItem,
   syncPluggyItem,
   updatePluggyItemInstitution,
@@ -99,9 +97,7 @@ export function OpenFinancePage() {
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const [connectingWidget, setConnectingWidget] = useState(false);
-  const [busyItemAction, setBusyItemAction] = useState<Record<string, 'sync' | 'refresh' | null>>(
-    {},
-  );
+  const [busyItemAction, setBusyItemAction] = useState<Record<string, 'sync' | null>>({});
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [selectedInstitutionId, setSelectedInstitutionId] = useState('');
   const [savingInstitution, setSavingInstitution] = useState(false);
@@ -227,21 +223,6 @@ export function OpenFinancePage() {
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao sincronizar conexão.');
-    } finally {
-      setBusyItemAction((prev) => ({ ...prev, [itemId]: null }));
-    }
-  };
-
-  const handleRefreshItem = async (itemId: string) => {
-    setBusyItemAction((prev) => ({ ...prev, [itemId]: 'refresh' }));
-    setError(null);
-    setFeedback(null);
-    try {
-      await refreshPluggyItem(itemId, true);
-      setFeedback('Coleta solicitada à instituição financeira e dados atualizados.');
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao atualizar conexão junto ao banco.');
     } finally {
       setBusyItemAction((prev) => ({ ...prev, [itemId]: null }));
     }
@@ -507,19 +488,6 @@ export function OpenFinancePage() {
                           className={`h-3.5 w-3.5 ${busy === 'sync' ? 'animate-spin' : ''}`}
                         />
                         {busy === 'sync' ? 'Sincronizando...' : 'Sincronizar'}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => void handleRefreshItem(item.pluggy_item_id)}
-                        disabled={busy !== null}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-100 transition hover:bg-slate-800 disabled:opacity-50"
-                        title="Solicitar nova coleta de dados diretamente na instituição"
-                      >
-                        <RotateCw
-                          className={`h-3.5 w-3.5 ${busy === 'refresh' ? 'animate-spin' : ''}`}
-                        />
-                        {busy === 'refresh' ? 'Atualizando...' : 'Atualizar no banco'}
                       </button>
 
                       <button
